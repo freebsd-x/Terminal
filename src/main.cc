@@ -52,6 +52,7 @@ struct SessionInfo {
 static XBusClient*            g_xbus          = nullptr;
 static std::vector<SessionInfo> g_sessions;
 static uint32_t               g_primary_id    = 0;    // session in pane 0
+static std::function<void()>  g_begin_rename;         // Ctrl+Shift+R: open the rename field
 static uint32_t               g_secondary_id  = 0;    // session in pane 1 (or 0 = no split)
 
 // Rebuild hooks (set after widget creation in main)
@@ -322,10 +323,16 @@ public:
     void mount(std::shared_ptr<Element> parent) noexcept override {
         parent_ = parent;
         renderNode_->setOwnerElement(shared_from_this());
+        // The primary pane takes the keyboard: a terminal is for typing into,
+        // and only a click on it used to give it focus.
+        auto term = std::static_pointer_cast<TerminalWidget>(widget_);
+        if (term->sessionId() == g_primary_id) XApplication::requestFocus(shared_from_this());
     }
     void update(std::shared_ptr<Widget> newWidget) noexcept override {
         widget_ = newWidget;
     }
+    // Tab belongs to the shell (completion); Shift+Tab still leaves the pane.
+    [[nodiscard]] bool wantsTabKey() const noexcept override { return true; }
     void unmount() noexcept override { parent_.reset(); }
 
     void syncState() noexcept override {
@@ -373,6 +380,11 @@ public:
                 if (g_rebuild_tabs)  g_rebuild_tabs();
                 if (g_rebuild_panes) g_rebuild_panes();
             });
+            return true;
+        }
+        // Ctrl+Shift+R — rename the current session
+        if (ctrl && shift && key == 19) {
+            if (g_begin_rename) g_begin_rename();
             return true;
         }
         // Ctrl+Shift+W — detach/close current pane
@@ -485,10 +497,18 @@ int main(int argc, char** argv) {
     pane_container->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 1.0f});
 
     // ── Rename overlay (shared, shown in tab_row) ─────────────────────────────
-    auto rename_input = std::make_shared<TextInputWidget>("Session name…");
+    auto rename_input = std::make_shared<TextInputWidget>("");
+    rename_input->setPlaceholder("Session name…");
     rename_input->setFixedSize(160.0f, 24.0f);
     rename_input->setVisibility(false);
     auto rename_session_id = std::make_shared<uint32_t>(0);
+    g_begin_rename = [=]() {
+        for (const auto& s : g_sessions)
+            if (s.id == g_primary_id) rename_input->setText(s.name);
+        *rename_session_id = g_primary_id;
+        rename_input->setVisibility(true);
+        (void)XApplication::focusWidget(rename_input);
+    };
 
     // ── Rebuild: tab bar ──────────────────────────────────────────────────────
     g_rebuild_tabs = [=]() {
@@ -540,11 +560,8 @@ int main(int argc, char** argv) {
             tab_row->addChild(tab_bg);
         }
 
-        // Rename input (hidden until double-click)
-        rename_input->setOnChanged([](const std::string&) {
-            // Update on Enter handled in key event
-        });
-        rename_input->setOnChanged([=](const std::string& v) {
+        // Rename input: hidden until Ctrl+Shift+R; Enter commits.
+        rename_input->setOnSubmit([=](const std::string& v) {
             if (*rename_session_id && !v.empty()) {
                 renameSession(*rename_session_id, v);
                 for (auto& s : g_sessions)
@@ -553,6 +570,9 @@ int main(int argc, char** argv) {
             rename_input->setVisibility(false);
             *rename_session_id = 0;
             if (g_rebuild_tabs) g_rebuild_tabs();
+            // Back to typing in the terminal, not in the now-hidden field.
+            if (auto it = g_pane_widgets.find(g_primary_id); it != g_pane_widgets.end())
+                (void)XApplication::focusWidget(it->second);
         });
         tab_row->addChild(rename_input);
 
