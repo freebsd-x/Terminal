@@ -886,6 +886,53 @@ const Line* Screen::absoluteLine(uint64_t n) const {
     return n < lines().size() ? &lines()[static_cast<size_t>(n)] : nullptr;
 }
 
+std::vector<Screen::Match> Screen::findAll(std::string_view query) const {
+    const auto fold = [](char32_t c) { return c >= U'A' && c <= U'Z' ? c + 32 : c; };
+    std::u32string q;
+    for (size_t i = 0; i < query.size();) {
+        const auto b = static_cast<unsigned char>(query[i]);
+        const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+        char32_t c = len == 1 ? b : len == 2 ? (b & 0x1F) : len == 3 ? (b & 0x0F) : (b & 0x07);
+        for (size_t k = 1; k < len && i + k < query.size(); ++k) c = (c << 6) | (static_cast<unsigned char>(query[i + k]) & 0x3F);
+        q.push_back(fold(c));
+        i += len;
+    }
+    std::vector<Match> out;
+    if (q.empty()) return out;
+    struct At {
+        uint64_t row;
+        int col, end_col;
+    };
+    std::u32string text;
+    std::vector<At> at;
+    const auto scan = [&] {
+        for (size_t i = 0; i + q.size() <= text.size() && out.size() < kMaxMatches; ++i)
+            if (std::equal(q.begin(), q.end(), text.begin() + static_cast<long>(i))) {
+                const At& a = at[i];
+                const At& z = at[i + q.size() - 1];
+                out.push_back({a.row, a.col, z.row, z.end_col});
+                i += q.size() - 1;
+            }
+        text.clear();
+        at.clear();
+    };
+    const uint64_t first = dropped_ + (alt_active_ ? scrollback_.size() : 0);
+    const uint64_t end = dropped_ + scrollback_.size() + lines().size();
+    for (uint64_t n = first; n < end && out.size() < kMaxMatches; ++n) {
+        const Line* line = absoluteLine(n);
+        if (!line) continue;
+        for (int c = 0; c < static_cast<int>(line->size()); ++c) {
+            const Cell& cell = (*line)[static_cast<size_t>(c)];
+            if (cell.width == 0) continue;
+            text.push_back(fold(cell.ch));
+            at.push_back({n, c, c + cell.width - 1});
+        }
+        if (line->empty() || !line->back().wrapped) scan();
+    }
+    scan();
+    return out;
+}
+
 std::string Screen::textBetween(uint64_t first, int first_col, uint64_t last, int last_col) const {
     std::string out;
     for (uint64_t n = first; n <= last; ++n) {

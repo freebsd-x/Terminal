@@ -90,6 +90,18 @@ public:
     [[nodiscard]] std::string textBetween(uint64_t first, int first_col, uint64_t last, int last_col) const;
     // That numbering's line, or null if it's gone.
     [[nodiscard]] const Line* absoluteLine(uint64_t n) const;
+    // Where `query` (UTF-8; ASCII case ignored) is, in the scrollback and screen (the
+    // alternate screen alone while it's shown), oldest first: rows joined where they
+    // wrapped, so a match may go on into the next row. Absolute rows; last_col is a
+    // wide character's second cell. At most kMaxMatches.
+    struct Match {
+        uint64_t first = 0;
+        int first_col = 0;
+        uint64_t last = 0;
+        int last_col = 0;
+    };
+    static constexpr size_t kMaxMatches = 10000;
+    [[nodiscard]] std::vector<Match> findAll(std::string_view query) const;
 
     // Modes the keyboard and mouse side looks at.
     [[nodiscard]] bool appCursorKeys() const { return app_cursor_; }

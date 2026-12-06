@@ -12,6 +12,7 @@
 //   • Horizontal split (⊟): primary left, secondary right
 //   • Vertical split (⊞): primary top, secondary bottom
 //   • Ctrl+Shift+C/V: clipboard copy/paste (preserved from original)
+//   • Ctrl+Shift+F: find in the scrollback (Enter/Up older, Shift+Enter/Down newer)
 //   • Ctrl+Shift+N: new session
 //   • Ctrl+Shift+W: close / detach current pane session
 //   • Session rename: double-click tab (TextInputWidget overlay)
@@ -247,6 +248,17 @@ public:
     };
     Selection selection;
     std::string preedit;   // what the input method is composing
+    // Ctrl+Shift+F: what's looked for, which match of how many (index -1: none), and
+    // where the one shown starts, to go on from.
+    struct Search {
+        bool on = false;
+        std::string query;
+        int index = -1, total = 0;
+        bool has_at = false;
+        uint64_t at_row = 0;
+        int at_col = 0;
+    };
+    Search search;
 };
 
 // The palette: xterm's 256 colours, the first 16 a little softer than VGA's.
@@ -312,6 +324,7 @@ public:
         bool selection = false;
         int sel_r0 = 0, sel_c0 = 0, sel_r1 = 0, sel_c1 = 0;
         std::string preedit;
+        std::string find_bar;   // "Find: …  2/5", top right, while finding
     };
     [[nodiscard]] bool selected(int r, int c) const {
         if (!snap_.selection) return false;
@@ -411,21 +424,34 @@ public:
         // What the input method is composing (a Hangul syllable on its way): at the
         // cursor, on its own background, underlined, over what's there.
         if (!snap_.preedit.empty() && snap_.cursor_row < static_cast<int>(snap_.lines.size())) {
-            int cells = 0;
-            for (size_t i = 0; i < snap_.preedit.size();) {
-                const unsigned char b = static_cast<unsigned char>(snap_.preedit[i]);
-                const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
-                char32_t c = len == 1 ? b : len == 2 ? (b & 0x1F) : len == 3 ? (b & 0x0F) : (b & 0x07);
-                for (size_t k = 1; k < len && i + k < snap_.preedit.size(); ++k) c = (c << 6) | (snap_.preedit[i + k] & 0x3F);
-                cells += std::max(1, fbx::term::charWidth(c));
-                i += len;
-            }
+            const int cells = utf8Cells(snap_.preedit);
             const float px = at.x_ + kPad + static_cast<float>(snap_.cursor_col) * cw;
             const float py = at.y_ + kPad + static_cast<float>(snap_.cursor_row) * kLineH;
             rect(dl, px, py, cw * static_cast<float>(cells), kLineH, kPreeditBg);
             textAt(dl, px, py + (kLineH - kFontSize) / 2 - 1, snap_.preedit, kDefaultFg, 0);
             rect(dl, px, py + kLineH - 2, cw * static_cast<float>(cells), 1, kDefaultFg);
         }
+        // Finding: what's looked for and which match, in a box at the top right.
+        if (!snap_.find_bar.empty()) {
+            const float w = cw * static_cast<float>(utf8Cells(snap_.find_bar)) + 16, h = kLineH + 8;
+            const float x = at.x_ + size_.width_ - w - 10, y = at.y_ + 6;
+            rect(dl, x - 1, y - 1, w + 2, h + 2, Color{0.36f, 0.46f, 0.66f, 1.0f});
+            rect(dl, x, y, w, h, Color{0.13f, 0.14f, 0.17f, 1.0f});
+            textAt(dl, x + 8, y + 4 + (kLineH - kFontSize) / 2 - 1, snap_.find_bar, kDefaultFg, 0);
+        }
+    }
+    // How many cells some UTF-8 text takes.
+    static int utf8Cells(const std::string& s) {
+        int cells = 0;
+        for (size_t i = 0; i < s.size();) {
+            const unsigned char b = static_cast<unsigned char>(s[i]);
+            const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+            char32_t c = len == 1 ? b : len == 2 ? (b & 0x1F) : len == 3 ? (b & 0x0F) : (b & 0x07);
+            for (size_t k = 1; k < len && i + k < s.size(); ++k) c = (c << 6) | (s[i + k] & 0x3F);
+            cells += std::max(1, fbx::term::charWidth(c));
+            i += len;
+        }
+        return cells;
     }
     // Where a window point falls in the grid: the shown row and column, clamped.
     [[nodiscard]] std::pair<int, int> cellAt(float x, float y) const noexcept {
@@ -742,7 +768,13 @@ public:
             snap.sel_c1 = r1 >= static_cast<int64_t>(snap.lines.size()) ? s.cols() - 1 : last.second;
             return 0;
         });
-        snap.preedit = term->preedit;
+        snap.preedit = term->search.on ? std::string() : term->preedit;
+        if (term->search.on) {
+            const auto& f = term->search;
+            snap.find_bar = "Find: " + f.query;
+            if (!f.query.empty())
+                snap.find_bar += f.total ? "   " + std::to_string(f.index + 1) + "/" + std::to_string(f.total) : "   no matches";
+        }
         grid_->setSnapshot(std::move(snap));
     }
 
@@ -760,8 +792,13 @@ public:
                 term->preedit = text;
             } else {
                 term->preedit.clear();
-                clearSelection(*term);
-                term->sendText(text);
+                if (term->search.on) {
+                    term->search.query += text;
+                    runSearch(*term, 0);
+                } else {
+                    clearSelection(*term);
+                    term->sendText(text);
+                }
             }
             XApplication::requestFrame();
             return true;
@@ -914,6 +951,39 @@ public:
         const bool    ctrl  = (ev.modifiers_ & 2) != 0;
         const bool    shift = (ev.modifiers_ & 1) != 0;
 
+        // Ctrl+Shift+F: find, in the scrollback and on the screen. Typing changes what's
+        // looked for (the newest match first); Enter or Up goes to an older one,
+        // Shift+Enter or Down a newer, Esc stops. The match is the selection: shown, and
+        // Ctrl+Shift+C copies it.
+        if (ctrl && shift && key == 33) {
+            if (!term->search.on) {
+                term->search = {};
+                term->search.on = true;
+            } else {
+                runSearch(*term, -1);
+            }
+            XApplication::requestFrame();
+            return true;
+        }
+        if (term->search.on && !(ctrl && shift && key == 46)) {
+            auto& f = term->search;
+            if (key == 1) {
+                f.on = false;
+            } else if ((key == 28 && !shift) || key == 103) {
+                runSearch(*term, -1);
+            } else if (key == 28 || key == 108) {
+                runSearch(*term, +1);
+            } else if (key == 14) {
+                while (!f.query.empty() && (static_cast<unsigned char>(f.query.back()) & 0xC0) == 0x80) f.query.pop_back();
+                if (!f.query.empty()) f.query.pop_back();
+                runSearch(*term, 0);
+            } else if (!ctrl && ev.char_value_ >= 0x20 && ev.char_value_ < 0x7F) {
+                f.query += static_cast<char>(ev.char_value_);
+                runSearch(*term, 0);
+            }
+            XApplication::requestFrame();
+            return true;
+        }
         // Ctrl+Shift+C — copy
         if (ctrl && shift && key == 46) {
             if (auto* bus = XApplication::getBus())
@@ -1081,6 +1151,50 @@ private:
             ::pwrite(fd.get(), url.data(), url.size(), 0) != static_cast<ssize_t>(url.size()))
             return;
         bus->Call("com.freebsdx.Terminal", static_cast<uint32_t>(TerminalOpcode::OpenUrl), {}, nullptr, std::move(fd));
+    }
+    // Finding: dir 0 when what's looked for changed (the match at or before the one
+    // shown, else the newest), -1 an older one, +1 a newer (round the ends). The match
+    // is selected, and the view scrolled to it if it's off the screen.
+    static void runSearch(TerminalWidget& t, int dir) {
+        auto& f = t.search;
+        const auto m = t.withScreen([&](const fbx::term::Screen& s, int) { return s.findAll(f.query); });
+        f.total = static_cast<int>(m.size());
+        if (m.empty()) {
+            f.index = -1;
+            t.selection.on = false;
+            return;
+        }
+        const int n = static_cast<int>(m.size());
+        const auto at = f.has_at ? std::make_pair(f.at_row, f.at_col) : std::make_pair(UINT64_MAX, 0);
+        int i = -1;
+        for (int k = 0; k < n; ++k)
+            if (std::make_pair(m[static_cast<size_t>(k)].first, m[static_cast<size_t>(k)].first_col) <= at) i = k;
+        if (dir == 0) {
+            if (i < 0) i = 0;
+        } else {
+            const bool exact = i >= 0 && std::make_pair(m[static_cast<size_t>(i)].first, m[static_cast<size_t>(i)].first_col) == at;
+            i = dir < 0 ? (exact ? i - 1 : i) : i + 1;
+            i = ((i % n) + n) % n;
+        }
+        const auto& r = m[static_cast<size_t>(i)];
+        f.index = i;
+        f.has_at = true;
+        f.at_row = r.first;
+        f.at_col = r.first_col;
+        t.selection.on = true;
+        t.selection.a_row = r.first;
+        t.selection.a_col = r.first_col;
+        t.selection.b_row = r.last;
+        t.selection.b_col = r.last_col;
+        t.withScreenMut([&](fbx::term::Screen& s, int& back) {
+            if (s.altScreen()) return 0;
+            const int64_t top0 = static_cast<int64_t>(s.dropped()) + static_cast<int64_t>(s.scrollback().size());
+            const int64_t shown = top0 - back;
+            if (static_cast<int64_t>(r.first) >= shown && static_cast<int64_t>(r.last) < shown + s.rows()) return 0;
+            back = static_cast<int>(std::clamp<int64_t>(top0 - (static_cast<int64_t>(r.first) - s.rows() / 3), 0,
+                                                       static_cast<int64_t>(s.scrollback().size())));
+            return 0;
+        });
     }
     static void clearSelection(TerminalWidget& t) {
         if (!t.selection.on) return;

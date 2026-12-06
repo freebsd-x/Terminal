@@ -217,6 +217,34 @@ TEST(Vt, ReflowLeavesNoSpaceWhereAWideCharacterWrapped) {
 }
 
 // A random stream mustn't crash it or leave the cursor off the screen.
+// Find: across a wrap, case ignored for ASCII, a wide character's two cells.
+TEST(Vt, FindsAcrossWrapsIgnoringCase) {
+    Screen s(5, 3);
+    s.feed("abcHEllo\r\nhello");      // "abcHE" wraps into "llo"
+    const auto m = s.findAll("hello");
+    ASSERT_EQ(m.size(), 2u);
+    EXPECT_EQ(m[0].first, 0u);
+    EXPECT_EQ(m[0].first_col, 3);
+    EXPECT_EQ(m[0].last, 1u);
+    EXPECT_EQ(m[0].last_col, 2);
+    EXPECT_EQ(m[1].first, 2u);
+    EXPECT_EQ(m[1].first_col, 0);
+    EXPECT_EQ(m[1].last_col, 4);
+    EXPECT_TRUE(s.findAll("xyz").empty());
+    EXPECT_TRUE(s.findAll("").empty());
+}
+
+TEST(Vt, FindsWideCharactersAndScrollback) {
+    Screen s(8, 2);
+    s.feed("x한글y\r\none\r\ntwo");     // the first line goes into the scrollback
+    const auto m = s.findAll("한글");
+    ASSERT_EQ(m.size(), 1u);
+    EXPECT_EQ(m[0].first, 0u);
+    EXPECT_EQ(m[0].first_col, 1);
+    EXPECT_EQ(m[0].last_col, 4);
+    EXPECT_EQ(s.textBetween(m[0].first, m[0].first_col, m[0].last, m[0].last_col), "한글");
+}
+
 TEST(Vt, SurvivesGarbage) {
     Screen s(13, 7);
     uint32_t x = 12345;
