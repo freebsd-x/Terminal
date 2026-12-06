@@ -159,6 +159,28 @@ TEST(Vt, WrappedLinesCopyAsOne) {
     EXPECT_FALSE(s.line(0).back().wrapped);
 }
 
+// OSC 52 puts text on the clipboard; asking for it isn't answered.
+TEST(Vt, Osc52SetsTheClipboard) {
+    Screen s(20, 2);
+    s.feed("\x1b]52;c;aGVsbG8g7ZWc6riA\x07");   // "hello 한글"
+    EXPECT_EQ(s.takeClipboard(), "hello 한글");
+    EXPECT_EQ(s.takeClipboard(), "");
+    s.feed("\x1b]52;c;?\x07");
+    EXPECT_EQ(s.takeClipboard(), "");
+    EXPECT_EQ(s.takeReplies(), "");
+}
+
+// OSC 8: the cells printed inside know their address.
+TEST(Vt, Osc8Hyperlinks) {
+    Screen s(20, 2);
+    s.feed("a\x1b]8;;https://x.test/p\x1b\\link\x1b]8;;\x1b\\b");
+    EXPECT_EQ(s.lineText(0), "alinkb");
+    EXPECT_EQ(s.line(0)[0].link, 0);
+    EXPECT_EQ(s.link(s.line(0)[1].link), "https://x.test/p");
+    EXPECT_EQ(s.link(s.line(0)[4].link), "https://x.test/p");
+    EXPECT_EQ(s.line(0)[5].link, 0);
+}
+
 // A random stream mustn't crash it or leave the cursor off the screen.
 TEST(Vt, SurvivesGarbage) {
     Screen s(13, 7);

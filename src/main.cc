@@ -37,6 +37,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <csignal>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <chrono>
 #include <cmath>
 
@@ -180,17 +182,21 @@ public:
     uint32_t sessionId() const noexcept { return session_id_; }
 
     void appendOutput(const uint8_t* data, size_t n) noexcept {
-        std::string replies;
+        std::string replies, clip;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             screen_.feed(std::string_view(reinterpret_cast<const char*>(data), n));
             replies = screen_.takeReplies();
+            clip = screen_.takeClipboard();
             // New output brings a scrolled-back view down to it.
             if (scroll_back_ != 0) scroll_back_ = 0;
         }
         // (The program asked: where's the cursor, what are you, what colour's the
         // background. Claude Code and the like wait for these before drawing.)
         if (!replies.empty()) sendInput(session_id_, replies.data(), replies.size());
+        // A program copied (OSC 52: Claude Code's /copy, editors, tmux).
+        if (!clip.empty())
+            if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, clip);
         XApplication::requestFrame();
     }
 
@@ -377,7 +383,7 @@ public:
                 std::string text;
                 size_t end = col;
                 if (ascii) {
-                    while (end < line.size() && line[end].width == 1 && line[end].ch < 0x80 && line[end].style == cell.style &&
+                    while (end < line.size() && line[end].width == 1 && line[end].ch < 0x80 && line[end].style == cell.style && line[end].link == cell.link &&
                            !cursorAt(static_cast<int>(r), static_cast<int>(end)) && !(cursorAt(static_cast<int>(r), static_cast<int>(col)) && end > col)) {
                         text += static_cast<char>(line[end].ch);
                         ++end;
@@ -397,6 +403,8 @@ public:
                 textAt(dl, cellX(col), y + (kLineH - kFontSize) / 2 - 1, text, fg, cell.style.attrs);
                 if (cell.style.attrs & fbx::term::kUnderline) rect(dl, cellX(col), y + kLineH - 3, cw * static_cast<float>(end - col), 1, fg);
                 if (cell.style.attrs & fbx::term::kStrike) rect(dl, cellX(col), y + kLineH / 2, cw * static_cast<float>(end - col), 1, fg);
+                if (cell.link && !(cell.style.attrs & fbx::term::kUnderline))   // (Ctrl+click opens it)
+                    rect(dl, cellX(col), y + kLineH - 3, cw * static_cast<float>(end - col), 1, Color{fg.r, fg.g, fg.b, fg.a * 0.45f});
                 col = std::max(end, col + 1);
             }
         }
@@ -772,6 +780,16 @@ public:
                 XApplication::requestFocus(shared_from_this());
                 activateIme();
             }
+            // Ctrl+click on a link (OSC 8) or a web address in the text: opened.
+            if (down && (ev.modifiers_ & 2) && (button == 272 || button == 0)) {
+                const std::string url = term->withScreen([&](const fbx::term::Screen& s, int back) {
+                    return urlAt(s, absoluteRow(s, back, row), col);
+                });
+                if (!url.empty()) {
+                    openUrl(url);
+                    return true;
+                }
+            }
             // A program that asked for the mouse (and not Shift held) gets it.
             const int mode = term->withScreen([](const fbx::term::Screen& s, int back) { return back == 0 ? s.mouseMode() : 0; });
             if (mode && !shift && !selecting_) {
@@ -1008,6 +1026,60 @@ private:
             ++abs;
         }
         return abs;
+    }
+    // The address at a place: its cell's OSC 8 link, else an http(s) address in the
+    // program's line there (over its wraps) that the place is in; "" if none.
+    static std::string urlAt(const fbx::term::Screen& s, uint64_t abs, int col) {
+        const fbx::term::Line* here = s.absoluteLine(abs);
+        if (!here || col < 0 || col >= static_cast<int>(here->size())) return {};
+        if (const uint16_t n = (*here)[static_cast<size_t>(col)].link) return s.link(n);
+        // The line as text, and where each cell's character starts in it.
+        const uint64_t first = lineStart(s, abs), last = lineEnd(s, abs);
+        std::string text;
+        size_t at = std::string::npos;
+        for (uint64_t r = first; r <= last; ++r) {
+            const fbx::term::Line* line = s.absoluteLine(r);
+            if (!line) break;
+            for (size_t c = 0; c < line->size(); ++c) {
+                if (r == abs && static_cast<int>(c) == col) at = text.size();
+                const fbx::term::Cell& cell = (*line)[c];
+                if (cell.width == 0) continue;
+                if (cell.ch < 0x80) text += static_cast<char>(cell.ch);
+                else text += '\x01';   // (not part of an address: ends one)
+            }
+        }
+        if (at == std::string::npos) return {};
+        const auto inUrl = [](char c) { return c > ' ' && c < 0x7f && c != '"' && c != '<' && c != '>' && c != '`'; };
+        size_t b = at, e = at;
+        if (!inUrl(text[at])) return {};
+        while (b > 0 && inUrl(text[b - 1])) --b;
+        while (e + 1 < text.size() && inUrl(text[e + 1])) ++e;
+        std::string word = text.substr(b, e - b + 1);
+        const size_t scheme = std::min(word.find("https://"), word.find("http://"));
+        if (scheme == std::string::npos || b + scheme > at) return {};
+        word = word.substr(scheme);
+        // Punctuation that ends a sentence or closes a bracket isn't part of it.
+        while (!word.empty() && std::string_view(".,;:!?)]}'").find(word.back()) != std::string_view::npos) {
+            if (word.back() == ')' && word.find('(') != std::string::npos) break;
+            word.pop_back();
+        }
+        return word.find("://") + 3 < word.size() ? word : std::string();
+    }
+    // Opened by the compositor (we're sandboxed): in the request, or in a shared-
+    // memory file with it when it's longer than one holds (a sign-in address is).
+    static void openUrl(const std::string& url) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        if (url.size() < sizeof(XBusMessage::payload_)) {
+            bus->Call("com.freebsdx.Terminal", static_cast<uint32_t>(TerminalOpcode::OpenUrl),
+                      {reinterpret_cast<const uint8_t*>(url.c_str()), url.size() + 1}, nullptr);
+            return;
+        }
+        fbx::xserver::UniqueFd fd(::shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600));
+        if (!fd || ::ftruncate(fd.get(), static_cast<off_t>(url.size())) != 0 ||
+            ::pwrite(fd.get(), url.data(), url.size(), 0) != static_cast<ssize_t>(url.size()))
+            return;
+        bus->Call("com.freebsdx.Terminal", static_cast<uint32_t>(TerminalOpcode::OpenUrl), {}, nullptr, std::move(fd));
     }
     static void clearSelection(TerminalWidget& t) {
         if (!t.selection.on) return;

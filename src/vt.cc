@@ -169,7 +169,7 @@ void Screen::byte(uint8_t b) {
     if (state_ == State::Osc) {
         if (b == 0x07) { oscDispatch(); state_ = State::Ground; }
         else if (b == 0x1B) state_ = State::OscEscape;
-        else if (osc_.size() < 4096) osc_ += static_cast<char>(b);
+        else if (osc_.size() < (osc_.starts_with("52;") ? kMaxOsc52 : 4096)) osc_ += static_cast<char>(b);
         return;
     }
     if (state_ == State::OscEscape) {
@@ -334,6 +334,7 @@ void Screen::print(char32_t c) {
     cell.ch = c;
     cell.width = static_cast<uint8_t>(w);
     cell.wrapped = false;
+    cell.link = cur_link_;
     cell.style = cur_.style;
     if (w == 2) {
         Cell& rest = line[static_cast<size_t>(cur_.col + 1)];
@@ -487,7 +488,7 @@ void Screen::escDispatch(uint8_t final) {
         if (intermediates_[0] == '(') cur_.line_drawing = final == '0';
         else if (intermediates_ == "#" && final == '8')
             for (Line& line : lines())
-                for (Cell& c : line) c = Cell{U'E', 1, false, Style{}};
+                for (Cell& c : line) c = Cell{U'E', 1, false, 0, Style{}};
         touch();
         return;
     }
@@ -698,6 +699,35 @@ void Screen::sgr() {
     }
 }
 
+const std::string& Screen::link(uint16_t n) const {
+    static const std::string none;
+    return n > 0 && n <= links_.size() ? links_[n - 1] : none;
+}
+
+namespace {
+std::string base64Decode(const std::string& in) {
+    std::string out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char ch : in) {
+        int v;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+        else if (ch == '+' || ch == '-') v = 62;
+        else if (ch == '/' || ch == '_') v = 63;
+        else continue;   // '=' and anything else
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>((acc >> bits) & 0xff);
+        }
+    }
+    return out;
+}
+}  // namespace
+
 void Screen::oscDispatch() {
     const size_t semi = osc_.find(';');
     const std::string code = osc_.substr(0, semi);
@@ -705,6 +735,24 @@ void Screen::oscDispatch() {
     if (code == "0" || code == "2") {
         title_ = rest;
         touch();
+    } else if (code == "52") {
+        // "52;<which>;<base64>": set the clipboard ("?" asks for it: not answered).
+        const size_t semi2 = rest.find(';');
+        const std::string data = semi2 == std::string::npos ? std::string() : rest.substr(semi2 + 1);
+        if (!data.empty() && data != "?") clipboard_ = base64Decode(data);
+    } else if (code == "8") {
+        // "8;<params>;<uri>": what's printed next links there; an empty uri ends it.
+        const size_t semi2 = rest.find(';');
+        const std::string uri = semi2 == std::string::npos ? std::string() : rest.substr(semi2 + 1);
+        if (uri.empty() || uri.size() > 8192) {
+            cur_link_ = 0;
+        } else if (!links_.empty() && links_.back() == uri) {
+            cur_link_ = static_cast<uint16_t>(links_.size());
+        } else {
+            if (links_.size() >= 65535) links_.clear();   // (old cells then point nowhere)
+            links_.push_back(uri);
+            cur_link_ = static_cast<uint16_t>(links_.size());
+        }
     } else if ((code == "10" || code == "11") && rest == "?") {
         // The default colours, asked for to tell a dark background from a light one.
         replies_ += code == "10" ? "\x1b]10;rgb:e6e6/e6e6/e6e6\x1b\\" : "\x1b]11;rgb:1414/1414/1717\x1b\\";

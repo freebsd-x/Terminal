@@ -52,6 +52,7 @@ struct Cell {
     // On a line's last cell: the text went on into the next line by auto-wrap (it's
     // one line of the program's, for copying and selecting).
     bool wrapped = false;
+    uint16_t link = 0;   // an OSC 8 hyperlink this is part of: Screen::link(n); 0 none
     Style style;
     bool operator==(const Cell&) const = default;
 };
@@ -103,6 +104,13 @@ public:
     // Bumped whenever anything shown changes, for redrawing only when it has.
     [[nodiscard]] uint64_t version() const { return version_; }
     bool takeBell() { return std::exchange(bell_, false); }
+    // Text a program put on the clipboard (OSC 52), taken (emptied) by the caller.
+    // (Asking for the clipboard's contents is never answered: what other programs
+    // copied isn't the program's to read.)
+    [[nodiscard]] std::string takeClipboard() { return std::exchange(clipboard_, {}); }
+    // An OSC 8 hyperlink's address, by a cell's link number ("" for 0 or unknown).
+    [[nodiscard]] const std::string& link(uint16_t n) const;
+    static constexpr size_t kMaxOsc52 = 8u << 20;   // (its base64)
 
     // The screen as text, a line each, trailing blanks dropped (copying, tests).
     [[nodiscard]] std::string text() const;
@@ -169,7 +177,9 @@ private:
     int utf8_left_ = 0;
     char32_t last_printed_ = 0;
 
-    std::string replies_, title_;
+    std::string replies_, title_, clipboard_;
+    std::vector<std::string> links_;   // OSC 8 addresses, 1-based in cells
+    uint16_t cur_link_ = 0;
     uint64_t version_ = 0;
     bool bell_ = false;
 };
