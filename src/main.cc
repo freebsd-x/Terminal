@@ -37,6 +37,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <csignal>
+#include <chrono>
+#include <cmath>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
@@ -192,9 +194,13 @@ public:
         XApplication::requestFrame();
     }
 
-    // The screen as text (copying).
+    // What to copy: the selection, or the screen if nothing's selected.
     std::string getOutput() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (selection.on) {
+            const auto [first, last] = selection.ordered();
+            return screen_.textBetween(first.first, first.second, last.first, last.second);
+        }
         return screen_.text();
     }
 
@@ -219,6 +225,22 @@ private:
     mutable std::mutex mutex_;
     fbx::term::Screen screen_;
     int scroll_back_ = 0;   // lines of the scrollback shown above the screen
+
+public:
+    // What's selected, in the screen's absolute numbering (Screen::dropped()+index), so
+    // it stays on its text as more scrolls in. a is where it began, b where it is.
+    struct Selection {
+        bool on = false;
+        uint64_t a_row = 0, b_row = 0;
+        int a_col = 0, b_col = 0;
+        // Ordered: first (row, col) to last.
+        [[nodiscard]] std::pair<std::pair<uint64_t, int>, std::pair<uint64_t, int>> ordered() const {
+            auto a = std::make_pair(a_row, a_col), b = std::make_pair(b_row, b_col);
+            return a <= b ? std::make_pair(a, b) : std::make_pair(b, a);
+        }
+    };
+    Selection selection;
+    std::string preedit;   // what the input method is composing
 };
 
 // The palette: xterm's 256 colours, the first 16 a little softer than VGA's.
@@ -243,6 +265,8 @@ static Color paletteColor(uint8_t i) {
 
 static constexpr Color kDefaultFg{0.902f, 0.902f, 0.902f, 1.0f};   // (what OSC 10 answers)
 static constexpr Color kDefaultBg{0.078f, 0.078f, 0.090f, 1.0f};   // (and OSC 11)
+static constexpr Color kSelection{0.26f, 0.42f, 0.70f, 0.55f};
+static constexpr Color kPreeditBg{0.22f, 0.24f, 0.30f, 1.0f};
 
 static Color resolve(const fbx::term::Color& c, bool fg) {
     using K = fbx::term::Color::Kind;
@@ -277,7 +301,19 @@ public:
         std::vector<fbx::term::Line> lines;
         int cursor_row = 0, cursor_col = 0;
         bool cursor_visible = true;
+        // The selection in shown rows (inclusive; none if !selection), and what the
+        // input method is composing at the cursor.
+        bool selection = false;
+        int sel_r0 = 0, sel_c0 = 0, sel_r1 = 0, sel_c1 = 0;
+        std::string preedit;
     };
+    [[nodiscard]] bool selected(int r, int c) const {
+        if (!snap_.selection) return false;
+        if (r < snap_.sel_r0 || r > snap_.sel_r1) return false;
+        if (r == snap_.sel_r0 && c < snap_.sel_c0) return false;
+        if (r == snap_.sel_r1 && c > snap_.sel_c1) return false;
+        return true;
+    }
 
     void setSnapshot(Snapshot s) noexcept {
         snap_ = std::move(s);
@@ -330,6 +366,9 @@ public:
                 if (!sameColor(bg, kDefaultBg)) rect(dl, cellX(col), y, cw * static_cast<float>(end - col), kLineH, bg);
                 col = end;
             }
+            // The selection, over the backgrounds and under the text.
+            for (size_t col = 0; col < line.size(); ++col)
+                if (selected(static_cast<int>(r), static_cast<int>(col))) rect(dl, cellX(col), y, cw, kLineH, kSelection);
             // Text: runs of plain cells of one style, wide or other characters alone.
             for (size_t col = 0; col < line.size();) {
                 const fbx::term::Cell& cell = line[col];
@@ -361,6 +400,31 @@ public:
                 col = std::max(end, col + 1);
             }
         }
+        // What the input method is composing (a Hangul syllable on its way): at the
+        // cursor, on its own background, underlined, over what's there.
+        if (!snap_.preedit.empty() && snap_.cursor_row < static_cast<int>(snap_.lines.size())) {
+            int cells = 0;
+            for (size_t i = 0; i < snap_.preedit.size();) {
+                const unsigned char b = static_cast<unsigned char>(snap_.preedit[i]);
+                const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+                char32_t c = len == 1 ? b : len == 2 ? (b & 0x1F) : len == 3 ? (b & 0x0F) : (b & 0x07);
+                for (size_t k = 1; k < len && i + k < snap_.preedit.size(); ++k) c = (c << 6) | (snap_.preedit[i + k] & 0x3F);
+                cells += std::max(1, fbx::term::charWidth(c));
+                i += len;
+            }
+            const float px = at.x_ + kPad + static_cast<float>(snap_.cursor_col) * cw;
+            const float py = at.y_ + kPad + static_cast<float>(snap_.cursor_row) * kLineH;
+            rect(dl, px, py, cw * static_cast<float>(cells), kLineH, kPreeditBg);
+            textAt(dl, px, py + (kLineH - kFontSize) / 2 - 1, snap_.preedit, kDefaultFg, 0);
+            rect(dl, px, py + kLineH - 2, cw * static_cast<float>(cells), 1, kDefaultFg);
+        }
+    }
+    // Where a window point falls in the grid: the shown row and column, clamped.
+    [[nodiscard]] std::pair<int, int> cellAt(float x, float y) const noexcept {
+        const Offset o = getAbsoluteOffset();
+        const int col = static_cast<int>(std::floor((x - o.x_ - kPad) / cellWidth()));
+        const int row = static_cast<int>(std::floor((y - o.y_ - kPad) / kLineH));
+        return {std::clamp(row, 0, std::max(0, fit_rows_ - 1)), std::clamp(col, 0, std::max(0, fit_cols_ - 1))};
     }
 
 private:
@@ -607,14 +671,20 @@ public:
         // The primary pane takes the keyboard: a terminal is for typing into,
         // and only a click on it used to give it focus.
         auto term = std::static_pointer_cast<TerminalWidget>(widget_);
-        if (term->sessionId() == g_primary_id) XApplication::requestFocus(shared_from_this());
+        if (term->sessionId() == g_primary_id) {
+            XApplication::requestFocus(shared_from_this());
+            activateIme();
+        }
     }
     void update(std::shared_ptr<Widget> newWidget) noexcept override {
         widget_ = newWidget;
     }
     // Tab belongs to the shell (completion); Shift+Tab still leaves the pane.
     [[nodiscard]] bool wantsTabKey() const noexcept override { return true; }
-    void unmount() noexcept override { parent_.reset(); }
+    void unmount() noexcept override {
+        deactivateIme();
+        parent_.reset();
+    }
 
     void syncState() noexcept override {
         Element::syncState();
@@ -647,22 +717,163 @@ public:
             out.cursor_visible = s.cursorVisible() && back == 0;
             return out;
         });
+        // The selection, in shown rows: the first shown row's absolute number is
+        // dropped + scrollback - back.
+        term->withScreen([&](const fbx::term::Screen& s, int back) {
+            const auto& sel = term->selection;
+            if (!sel.on) return 0;
+            const int64_t top = static_cast<int64_t>(s.dropped()) + static_cast<int64_t>(s.altScreen() ? 0 : s.scrollback().size()) - back;
+            const auto [first, last] = sel.ordered();
+            const int64_t r0 = static_cast<int64_t>(first.first) - top, r1 = static_cast<int64_t>(last.first) - top;
+            if (r1 < 0 || r0 >= static_cast<int64_t>(snap.lines.size())) return 0;
+            snap.selection = true;
+            snap.sel_r0 = static_cast<int>(std::max<int64_t>(r0, 0));
+            snap.sel_c0 = r0 < 0 ? 0 : first.second;
+            snap.sel_r1 = static_cast<int>(std::min<int64_t>(r1, static_cast<int64_t>(snap.lines.size()) - 1));
+            snap.sel_c1 = r1 >= static_cast<int64_t>(snap.lines.size()) ? s.cols() - 1 : last.second;
+            return 0;
+        });
+        snap.preedit = term->preedit;
         grid_->setSnapshot(std::move(snap));
     }
 
     [[nodiscard]] bool handleEvent(const InputMessage& ev) noexcept override {
         auto term = std::static_pointer_cast<TerminalWidget>(widget_);
 
-        // Mouse-button state is in char_value_ (value_b_ holds the cursor position).
-        if (ev.type_ == InputEventType::MouseButton && ev.char_value_ != 0) {
-            XApplication::requestFocus(shared_from_this());
+        // The input method: finished text goes to the program, what's being composed
+        // is shown at the cursor till then. (Up to 8 bytes each: value_a_, value_b_.)
+        if (ev.type_ == InputEventType::ImePreedit || ev.type_ == InputEventType::ImeCommit) {
+            const uint32_t len = std::min<uint32_t>(ev.modifiers_, 8u);
+            std::string text(len, '\0');
+            if (len > 0) std::memcpy(text.data(), &ev.value_a_, std::min(len, 4u));
+            if (len > 4) std::memcpy(text.data() + 4, &ev.value_b_, len - 4u);
+            if (ev.type_ == InputEventType::ImePreedit) {
+                term->preedit = text;
+            } else {
+                term->preedit.clear();
+                clearSelection(*term);
+                term->sendText(text);
+            }
+            XApplication::requestFrame();
             return true;
         }
-        // The wheel: back through the scrollback; on a full-screen program's
-        // alternate screen (no scrollback there), the arrow keys, as xterm does.
+
+        if (ev.type_ == InputEventType::MouseButton || ev.type_ == InputEventType::MouseMove) {
+            float mx = 0, my = 0;
+            XApplication::cursorPosition(mx, my);
+            const auto [row, col] = grid_->cellAt(mx, my);
+            const bool down = ev.type_ == InputEventType::MouseButton && ev.char_value_ != 0;
+            const bool up = ev.type_ == InputEventType::MouseButton && ev.char_value_ == 0;
+            const uint32_t button = ev.type_ == InputEventType::MouseButton ? (ev.modifiers_ >> 16) : 0;
+            const bool shift = (ev.modifiers_ & 1) != 0;
+            const bool captured = XApplication::getPointerCapture().get() == this;
+            if (ev.type_ == InputEventType::MouseMove && !captured && !reporting_drag_) return Element::handleEvent(ev);
+            if (down) {
+                XApplication::requestFocus(shared_from_this());
+                activateIme();
+            }
+            // A program that asked for the mouse (and not Shift held) gets it.
+            const int mode = term->withScreen([](const fbx::term::Screen& s, int back) { return back == 0 ? s.mouseMode() : 0; });
+            if (mode && !shift && !selecting_) {
+                const int b = button == 273 ? 2 : button == 274 ? 1 : 0;
+                if (down) {
+                    reporting_drag_ = true;
+                    reportMouse(*term, b, row, col, true, false);
+                    XApplication::capturePointer(shared_from_this());
+                } else if (up) {
+                    reporting_drag_ = false;
+                    reportMouse(*term, b, row, col, false, false);
+                } else if (mode >= 1002) {
+                    reportMouse(*term, b, row, col, true, true);
+                }
+                return true;
+            }
+            if (down && button == 274) {   // middle: paste
+                pasteClipboard(term);
+                return true;
+            }
+            if (down && (button == 272 || button == 0)) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool again = now - last_click_ < std::chrono::milliseconds(400) && row == last_row_ && col == last_col_;
+                clicks_ = again ? clicks_ % 3 + 1 : 1;
+                last_click_ = now;
+                last_row_ = row;
+                last_col_ = col;
+                term->withScreen([&](const fbx::term::Screen& s, int back) {
+                    const uint64_t abs = absoluteRow(s, back, row);
+                    auto& sel = term->selection;
+                    sel.a_row = sel.b_row = abs;
+                    sel.a_col = sel.b_col = col;
+                    sel.on = false;
+                    if (clicks_ >= 2) {
+                        const auto [from, to] = unitAt(s, abs, col);
+                        anchor_row_ = anchor_end_row_ = abs;
+                        anchor_from_ = from;
+                        anchor_to_ = to;
+                        if (clicks_ >= 3) {   // the program's whole line, over its wraps
+                            anchor_row_ = lineStart(s, abs);
+                            anchor_end_row_ = lineEnd(s, abs);
+                        }
+                        sel.a_row = anchor_row_;
+                        sel.b_row = anchor_end_row_;
+                        sel.a_col = from;
+                        sel.b_col = to;
+                        sel.on = true;
+                    }
+                    return 0;
+                });
+                selecting_ = true;
+                XApplication::capturePointer(shared_from_this());
+                XApplication::requestFrame();
+                return true;
+            }
+            if (selecting_ && (ev.type_ == InputEventType::MouseMove || up)) {
+                term->withScreen([&](const fbx::term::Screen& s, int back) {
+                    auto& sel = term->selection;
+                    const uint64_t abs = absoluteRow(s, back, row);
+                    if (clicks_ == 1) {
+                        if (abs != sel.a_row || col != sel.a_col) sel.on = true;
+                        sel.b_row = abs;
+                        sel.b_col = col;
+                    } else {
+                        // Words or lines: it grows by whole ones, from the one clicked,
+                        // whichever way the pointer goes.
+                        const auto [from, to] = unitAt(s, abs, col);
+                        const bool lines = clicks_ >= 3;
+                        if (std::make_pair(abs, col) >= std::make_pair(anchor_row_, anchor_from_)) {
+                            sel.a_row = anchor_row_;
+                            sel.a_col = anchor_from_;
+                            sel.b_row = lines ? std::max(lineEnd(s, abs), anchor_end_row_) : abs;
+                            sel.b_col = lines ? s.cols() - 1 : std::max(to, abs == anchor_row_ ? anchor_to_ : to);
+                        } else {
+                            sel.a_row = anchor_end_row_;
+                            sel.a_col = anchor_to_;
+                            sel.b_row = lines ? lineStart(s, abs) : abs;
+                            sel.b_col = from;
+                        }
+                    }
+                    return 0;
+                });
+                if (up) selecting_ = false;
+                XApplication::requestFrame();
+                return true;
+            }
+            return down || up;
+        }
+        // The wheel: to a program that asked for the mouse; else back through the
+        // scrollback; on a full-screen program's alternate screen (no scrollback
+        // there), the arrow keys, as xterm does.
         if (ev.type_ == InputEventType::MouseWheel) {
             const int steps = ev.value_b_ > 0 ? 3 : ev.value_b_ < 0 ? -3 : 0;
             if (!steps) return true;
+            float mx = 0, my = 0;
+            XApplication::cursorPosition(mx, my);
+            const auto [row, col] = grid_->cellAt(mx, my);
+            const int mode = term->withScreen([](const fbx::term::Screen& s, int back) { return back == 0 ? s.mouseMode() : 0; });
+            if (mode && !(ev.modifiers_ & 1)) {
+                for (int i = 0; i < std::abs(steps); ++i) reportMouse(*term, steps < 0 ? 64 : 65, row, col, true, false);
+                return true;
+            }
             std::string keys;
             term->withScreenMut([&](fbx::term::Screen& s, int& back) {
                 if (s.altScreen()) {
@@ -692,15 +903,7 @@ public:
         }
         // Ctrl+Shift+V — paste
         if (ctrl && shift && key == 47) {
-            if (auto* bus = XApplication::getBus()) {
-                std::weak_ptr<TerminalWidget> weak = term;
-                Clipboard::getString(*bus, [weak](const std::string& text) {
-                    auto t = weak.lock();
-                    if (!t) return;
-                    const bool bracketed = t->withScreen([](const fbx::term::Screen& s, int) { return s.bracketedPaste(); });
-                    t->sendText(pasteBytes(text, bracketed));
-                });
-            }
+            pasteClipboard(term);
             return true;
         }
         // Shift+Page Up/Down: the scrollback, a screen at a time.
@@ -758,6 +961,7 @@ public:
         });
         const std::string bytes = keyBytes(key, ev.char_value_, ev.modifiers_, app_cursor);
         if (bytes.empty()) return false;
+        clearSelection(*term);
         term->sendText(bytes);
         return true;
     }
@@ -767,7 +971,98 @@ public:
     }
 
 private:
+    // A shown row's place in the screen's absolute numbering.
+    static uint64_t absoluteRow(const fbx::term::Screen& s, int back, int row) {
+        const int64_t top = static_cast<int64_t>(s.dropped()) + static_cast<int64_t>(s.altScreen() ? 0 : s.scrollback().size()) - back;
+        return static_cast<uint64_t>(std::max<int64_t>(0, top + row));
+    }
+    // What a double-click (a word: the run of non-blanks there) or triple-click (the
+    // line) takes at a place: its first and last columns.
+    std::pair<int, int> unitAt(const fbx::term::Screen& s, uint64_t abs, int col) const {
+        const fbx::term::Line* line = s.absoluteLine(abs);
+        if (!line || line->empty()) return {col, col};
+        if (clicks_ >= 3) return {0, static_cast<int>(line->size()) - 1};
+        const auto word = [&](int c) {
+            return c >= 0 && c < static_cast<int>(line->size()) && (*line)[static_cast<size_t>(c)].ch != U' ';
+        };
+        int from = col, to = col;
+        if (word(col)) {
+            while (word(from - 1)) --from;
+            while (word(to + 1)) ++to;
+        }
+        return {from, to};
+    }
+    // The first and last screen lines of the program's line at abs (they differ when
+    // it wrapped).
+    static uint64_t lineStart(const fbx::term::Screen& s, uint64_t abs) {
+        while (abs > 0) {
+            const fbx::term::Line* prev = s.absoluteLine(abs - 1);
+            if (!prev || prev->empty() || !prev->back().wrapped) break;
+            --abs;
+        }
+        return abs;
+    }
+    static uint64_t lineEnd(const fbx::term::Screen& s, uint64_t abs) {
+        for (const fbx::term::Line* l = s.absoluteLine(abs); l && !l->empty() && l->back().wrapped; l = s.absoluteLine(abs)) {
+            if (!s.absoluteLine(abs + 1)) break;
+            ++abs;
+        }
+        return abs;
+    }
+    static void clearSelection(TerminalWidget& t) {
+        if (!t.selection.on) return;
+        t.selection.on = false;
+        XApplication::requestFrame();
+    }
+    static void pasteClipboard(const std::shared_ptr<TerminalWidget>& term) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        std::weak_ptr<TerminalWidget> weak = term;
+        Clipboard::getString(*bus, [weak](const std::string& text) {
+            auto t = weak.lock();
+            if (!t) return;
+            const bool bracketed = t->withScreen([](const fbx::term::Screen& s, int) { return s.bracketedPaste(); });
+            t->sendText(pasteBytes(text, bracketed));
+        });
+    }
+    // A mouse event for a program that asked for them: SGR form (1006) if it said
+    // so, else the old one (cells up to 223). b: 0 left, 1 middle, 2 right, 64/65 wheel.
+    static void reportMouse(TerminalWidget& t, int b, int row, int col, bool press, bool motion) {
+        const bool sgr = t.withScreen([](const fbx::term::Screen& s, int) { return s.mouseSgr(); });
+        const int code = b + (motion ? 32 : 0);
+        std::string out;
+        if (sgr) {
+            out = "\x1b[<" + std::to_string(code) + ";" + std::to_string(col + 1) + ";" + std::to_string(row + 1) + (press ? "M" : "m");
+        } else {
+            if (col > 222 || row > 222) return;
+            out = "\x1b[M";
+            out += static_cast<char>(32 + (press ? code : 3));
+            out += static_cast<char>(32 + col + 1);
+            out += static_cast<char>(32 + row + 1);
+        }
+        t.sendText(out);
+    }
+    // The system input method, for typing Hangul (and the rest): on while the terminal
+    // has the keyboard; 한/영 or Shift+Space switches it, as in any text field.
+    void activateIme() noexcept {
+        if (auto* bus = XApplication::getBus()) {
+            IMEActivateRequest req{};
+            req.locale_ = 0;   // (the system default)
+            bus->Call("com.freebsdx.IME", static_cast<uint32_t>(IMEOpcode::Activate),
+                      {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [](const XBusMessage&) {});
+        }
+    }
+    void deactivateIme() noexcept {
+        if (auto* bus = XApplication::getBus())
+            bus->Call("com.freebsdx.IME", static_cast<uint32_t>(IMEOpcode::Deactivate), {}, [](const XBusMessage&) {});
+    }
+
     std::shared_ptr<RenderTermGrid> grid_;
+    bool selecting_ = false, reporting_drag_ = false;
+    int clicks_ = 0, last_row_ = -1, last_col_ = -1;
+    uint64_t anchor_row_ = 0, anchor_end_row_ = 0;   // the word or line a double/triple click took
+    int anchor_from_ = 0, anchor_to_ = 0;
+    std::chrono::steady_clock::time_point last_click_{};
 };
 
 std::shared_ptr<Element> TerminalWidget::createElement() noexcept {

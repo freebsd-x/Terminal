@@ -138,6 +138,27 @@ TEST(Vt, ResizeKeepsTheCursorLine) {
     EXPECT_EQ(s.line(0).size(), 4u);
 }
 
+TEST(Vt, TextBetweenForSelections) {
+    Screen s(10, 2);
+    s.feed("one\r\ntwo 한글\r\nthree");   // "one" scrolls off into the scrollback
+    ASSERT_EQ(s.scrollback().size(), 1u);
+    EXPECT_EQ(s.textBetween(0, 0, 2, 9), "one\ntwo 한글\nthree");
+    EXPECT_EQ(s.textBetween(1, 4, 1, 7), "한글");
+    EXPECT_EQ(s.textBetween(0, 1, 1, 1), "ne\ntw");
+    EXPECT_EQ(s.absoluteLine(5), nullptr);
+}
+
+// A line the program wrote that wrapped is copied as one line.
+TEST(Vt, WrappedLinesCopyAsOne) {
+    Screen s(5, 3);
+    s.feed("abcdefgh\r\nxy");
+    EXPECT_TRUE(s.line(0).back().wrapped);
+    EXPECT_FALSE(s.line(1).back().wrapped);
+    EXPECT_EQ(s.textBetween(0, 0, 2, 4), "abcdefgh\nxy");
+    s.feed("\x1b[1;1H\x1b[2K");   // erasing it ends that
+    EXPECT_FALSE(s.line(0).back().wrapped);
+}
+
 // A random stream mustn't crash it or leave the cursor off the screen.
 TEST(Vt, SurvivesGarbage) {
     Screen s(13, 7);

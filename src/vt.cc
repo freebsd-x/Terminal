@@ -142,7 +142,10 @@ void Screen::resize(int cols, int rows) {
         for (Line& line : *screen) line.resize(static_cast<size_t>(cols), Cell{});
     }
     for (Line& line : scrollback_) line.resize(static_cast<size_t>(cols), Cell{});
-    while (scrollback_.size() > kMaxScrollback) scrollback_.pop_front();
+    while (scrollback_.size() > kMaxScrollback) {
+        scrollback_.pop_front();
+        ++dropped_;
+    }
     cols_ = cols;
     rows_ = rows;
     top_ = 0;
@@ -294,6 +297,7 @@ void Screen::print(char32_t c) {
     last_printed_ = c;
     if (cur_.pending_wrap) {
         if (autowrap_) {
+            screen[static_cast<size_t>(cur_.row)].back().wrapped = true;
             cur_.col = 0;
             lineFeed();
         }
@@ -303,6 +307,7 @@ void Screen::print(char32_t c) {
         // No room for both halves: the line wraps first (the last cell stays blank).
         if (autowrap_) {
             screen[static_cast<size_t>(cur_.row)][static_cast<size_t>(cur_.col)] = blankCell();
+            screen[static_cast<size_t>(cur_.row)].back().wrapped = true;
             cur_.col = 0;
             lineFeed();
         } else {
@@ -328,6 +333,7 @@ void Screen::print(char32_t c) {
     Cell& cell = line[static_cast<size_t>(cur_.col)];
     cell.ch = c;
     cell.width = static_cast<uint8_t>(w);
+    cell.wrapped = false;
     cell.style = cur_.style;
     if (w == 2) {
         Cell& rest = line[static_cast<size_t>(cur_.col + 1)];
@@ -385,7 +391,10 @@ void Screen::scrollUp(int top, int bottom, int n) {
         // Off the top of the whole main screen: into the scrollback.
         if (!alt_active_ && top == 0) {
             scrollback_.push_back(std::move(screen[static_cast<size_t>(top)]));
-            if (scrollback_.size() > kMaxScrollback) scrollback_.pop_front();
+            if (scrollback_.size() > kMaxScrollback) {
+                scrollback_.pop_front();
+                ++dropped_;
+            }
         }
         screen.erase(screen.begin() + top);
         screen.insert(screen.begin() + bottom, blankLine());
@@ -478,7 +487,7 @@ void Screen::escDispatch(uint8_t final) {
         if (intermediates_[0] == '(') cur_.line_drawing = final == '0';
         else if (intermediates_ == "#" && final == '8')
             for (Line& line : lines())
-                for (Cell& c : line) c = Cell{U'E', 1, Style{}};
+                for (Cell& c : line) c = Cell{U'E', 1, false, Style{}};
         touch();
         return;
     }
@@ -701,6 +710,38 @@ void Screen::oscDispatch() {
         replies_ += code == "10" ? "\x1b]10;rgb:e6e6/e6e6/e6e6\x1b\\" : "\x1b]11;rgb:1414/1414/1717\x1b\\";
     }
     osc_.clear();
+}
+
+const Line* Screen::absoluteLine(uint64_t n) const {
+    if (n < dropped_) return nullptr;
+    n -= dropped_;
+    if (!alt_active_ && n < scrollback_.size()) return &scrollback_[static_cast<size_t>(n)];
+    if (!alt_active_) n -= scrollback_.size();
+    else if (n < scrollback_.size()) return nullptr;   // (the alternate screen has none)
+    else n -= scrollback_.size();
+    return n < lines().size() ? &lines()[static_cast<size_t>(n)] : nullptr;
+}
+
+std::string Screen::textBetween(uint64_t first, int first_col, uint64_t last, int last_col) const {
+    std::string out;
+    for (uint64_t n = first; n <= last; ++n) {
+        const Line* line = absoluteLine(n);
+        std::string text;
+        if (line) {
+            const int from = n == first ? std::max(0, first_col) : 0;
+            const int to = n == last ? std::min(last_col, static_cast<int>(line->size()) - 1) : static_cast<int>(line->size()) - 1;
+            for (int c = from; c <= to; ++c) {
+                const Cell& cell = (*line)[static_cast<size_t>(c)];
+                if (cell.width != 0) appendUtf8(text, cell.ch);
+            }
+        }
+        const bool wrapped = line && !line->empty() && line->back().wrapped;
+        if (!wrapped || n == last)
+            while (!text.empty() && text.back() == ' ') text.pop_back();
+        out += text;
+        if (n != last && !wrapped) out += '\n';
+    }
+    return out;
 }
 
 std::string Screen::lineText(int row) const {

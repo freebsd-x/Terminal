@@ -49,6 +49,9 @@ struct Style {
 struct Cell {
     char32_t ch = U' ';
     uint8_t width = 1;
+    // On a line's last cell: the text went on into the next line by auto-wrap (it's
+    // one line of the program's, for copying and selecting).
+    bool wrapped = false;
     Style style;
     bool operator==(const Cell&) const = default;
 };
@@ -75,6 +78,17 @@ public:
 
     // Lines scrolled off the top of the main screen, oldest first.
     [[nodiscard]] const std::deque<Line>& scrollback() const { return scrollback_; }
+    // How many lines have gone off the top of the scrollback (its limit): with it, a
+    // line's place in everything ever shown (dropped + its index) stays the same as
+    // more scrolls in, which is what a selection holds on to.
+    [[nodiscard]] uint64_t dropped() const { return dropped_; }
+    // The text of lines [first, last] in that numbering (scrollback, then the screen),
+    // from column first_col of the first to last_col of the last (inclusive); trailing
+    // blanks of each line left out, lines joined with '\n' (but those that wrapped
+    // into the next joined as they were).
+    [[nodiscard]] std::string textBetween(uint64_t first, int first_col, uint64_t last, int last_col) const;
+    // That numbering's line, or null if it's gone.
+    [[nodiscard]] const Line* absoluteLine(uint64_t n) const;
 
     // Modes the keyboard and mouse side looks at.
     [[nodiscard]] bool appCursorKeys() const { return app_cursor_; }
@@ -136,6 +150,7 @@ private:
     int cols_, rows_;
     std::vector<Line> main_, alt_;
     std::deque<Line> scrollback_;
+    uint64_t dropped_ = 0;
     bool alt_active_ = false;
     Cursor cur_, saved_, saved_main_;
     int top_ = 0, bottom_;               // scroll region, inclusive
