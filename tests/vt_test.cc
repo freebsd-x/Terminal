@@ -1,0 +1,157 @@
+// Tests for the terminal emulator (src/vt.h): what programs print, as a screen.
+
+#include "../src/vt.h"
+
+#include <gtest/gtest.h>
+
+using fbx::term::Color;
+using fbx::term::Screen;
+
+TEST(Vt, PrintsWrapsAndScrolls) {
+    Screen s(5, 3);
+    s.feed("hello world\r\nab");
+    EXPECT_EQ(s.text(), " worl\nd\nab\n");   // the last 3 of its 4 lines
+    EXPECT_EQ(s.scrollback().front()[0].ch, U'h');
+    EXPECT_EQ(s.scrollback().size(), 1u);
+    EXPECT_EQ(s.cursorRow(), 2);
+    EXPECT_EQ(s.cursorCol(), 2);
+}
+
+TEST(Vt, PendingWrapAtTheEdge) {
+    Screen s(3, 2);
+    s.feed("abc");
+    EXPECT_EQ(s.cursorRow(), 0);   // not wrapped until the next character
+    s.feed("\r\nx");
+    EXPECT_EQ(s.text(), "abc\nx\n");
+}
+
+TEST(Vt, CursorMovesAndErases) {
+    Screen s(10, 3);
+    s.feed("0123456789\x1b[2;3Hab\x1b[1;5H\x1b[K\x1b[3;1Hxyz\x1b[1D\x1b[1P");
+    EXPECT_EQ(s.lineText(0), "0123");
+    EXPECT_EQ(s.lineText(1), "  ab");
+    EXPECT_EQ(s.lineText(2), "xy");
+    s.feed("\x1b[2J");
+    EXPECT_EQ(s.text(), "\n");
+}
+
+TEST(Vt, ColoursAndAttributes) {
+    Screen s(10, 1);
+    s.feed("\x1b[1;31mA\x1b[38;5;200mB\x1b[38;2;10;20;30;48;5;4mC\x1b[0mD");
+    const auto& l = s.line(0);
+    EXPECT_EQ(l[0].style.fg, Color::indexed(1));
+    EXPECT_TRUE(l[0].style.attrs & fbx::term::kBold);
+    EXPECT_EQ(l[1].style.fg, Color::indexed(200));
+    EXPECT_EQ(l[2].style.fg, Color::rgb(10, 20, 30));
+    EXPECT_EQ(l[2].style.bg, Color::indexed(4));
+    EXPECT_EQ(l[3].style, fbx::term::Style{});
+    s.feed("\r\x1b[38:2::1:2:3mE");
+    EXPECT_EQ(s.line(0)[0].style.fg, Color::rgb(1, 2, 3));
+}
+
+TEST(Vt, WideCharactersTakeTwoCells) {
+    Screen s(5, 2);
+    s.feed("a한글");
+    EXPECT_EQ(s.line(0)[1].width, 2);
+    EXPECT_EQ(s.line(0)[2].width, 0);
+    EXPECT_EQ(s.line(0)[3].ch, U'글');
+    EXPECT_EQ(s.lineText(0), "a한글");
+    // No room for a wide one at the last column: it goes to the next line.
+    Screen t(4, 2);
+    t.feed("abc한");
+    EXPECT_EQ(t.lineText(0), "abc");
+    EXPECT_EQ(t.lineText(1), "한");
+    // Overwriting half of one clears the other half.
+    s.feed("\x1b[1;3Hx");
+    EXPECT_EQ(s.lineText(0), "a x글");
+}
+
+TEST(Vt, AlternateScreenKeepsTheMainOne) {
+    Screen s(10, 3);
+    s.feed("shell$ ls\r\n");
+    s.feed("\x1b[?1049h\x1b[Hfull screen");
+    EXPECT_TRUE(s.altScreen());
+    EXPECT_EQ(s.lineText(0), "full scree");
+    s.feed("\x1b[?1049l");
+    EXPECT_FALSE(s.altScreen());
+    EXPECT_EQ(s.lineText(0), "shell$ ls");
+    EXPECT_EQ(s.cursorRow(), 1);
+}
+
+TEST(Vt, ScrollRegionsAndLineEdits) {
+    Screen s(5, 5);
+    s.feed("1\r\n2\r\n3\r\n4\r\n5");
+    s.feed("\x1b[2;4r\x1b[4;1H\n");   // scroll lines 2-4 only
+    EXPECT_EQ(s.text(), "1\n3\n4\n\n5\n");
+    s.feed("\x1b[r\x1b[2;1H\x1b[L");    // insert a line at 2
+    EXPECT_EQ(s.text(), "1\n\n3\n4\n");   // (blank lines at the end left out)
+    s.feed("\x1b[1;1H\x1b[2M");          // delete two at 1
+    EXPECT_EQ(s.text(), "3\n4\n");
+}
+
+TEST(Vt, AnswersQueries) {
+    Screen s(80, 24);
+    s.feed("\x1b[5;10H\x1b[6n\x1b[c\x1b[>c\x1b]11;?\x07\x1b[?u");
+    EXPECT_EQ(s.takeReplies(), "\x1b[5;10R\x1b[?62;22c\x1b[>1;10;0c\x1b]11;rgb:1414/1414/1717\x1b\\\x1b[?0u");
+    EXPECT_EQ(s.takeReplies(), "");
+}
+
+TEST(Vt, ModesTheKeyboardSideNeeds) {
+    Screen s(10, 2);
+    s.feed("\x1b[?1h\x1b[?2004h\x1b[?1000;1006h\x1b[?25l");
+    EXPECT_TRUE(s.appCursorKeys());
+    EXPECT_TRUE(s.bracketedPaste());
+    EXPECT_EQ(s.mouseMode(), 1000);
+    EXPECT_TRUE(s.mouseSgr());
+    EXPECT_FALSE(s.cursorVisible());
+    s.feed("\x1b[?2004l\x1b[?25h");
+    EXPECT_FALSE(s.bracketedPaste());
+    EXPECT_TRUE(s.cursorVisible());
+}
+
+TEST(Vt, SplitSequencesAndUtf8) {
+    Screen s(10, 1);
+    const std::string all = "\x1b[31m한\x1b]0;title\x1b\\z";
+    for (char c : all) s.feed(std::string_view(&c, 1));   // a byte at a time
+    EXPECT_EQ(s.lineText(0), "한z");
+    EXPECT_EQ(s.title(), "title");
+    EXPECT_EQ(s.line(0)[0].style.fg, Color::indexed(1));
+}
+
+TEST(Vt, LineDrawingAndTabs) {
+    Screen s(20, 1);
+    s.feed("\x1b(0lqk\x1b(B\tx");
+    EXPECT_EQ(s.lineText(0), "┌─┐     x");
+}
+
+TEST(Vt, ResizeKeepsTheCursorLine) {
+    Screen s(10, 4);
+    s.feed("a\r\nb\r\nc\r\nd");
+    s.resize(10, 2);
+    EXPECT_EQ(s.text(), "c\nd\n");
+    EXPECT_EQ(s.cursorRow(), 1);
+    EXPECT_EQ(s.scrollback().size(), 2u);
+    s.resize(10, 4);   // back from the scrollback
+    EXPECT_EQ(s.text(), "a\nb\nc\nd\n");
+    s.resize(4, 4);
+    EXPECT_EQ(s.cols(), 4);
+    EXPECT_EQ(s.line(0).size(), 4u);
+}
+
+// A random stream mustn't crash it or leave the cursor off the screen.
+TEST(Vt, SurvivesGarbage) {
+    Screen s(13, 7);
+    uint32_t x = 12345;
+    std::string junk;
+    for (int i = 0; i < 200000; ++i) {
+        x = x * 1103515245 + 12345;
+        const char pick[] = "\x1b[;?0123456789HJKLMPm@ABCDrhl\r\n\t\x08 a한";
+        junk += pick[(x >> 16) % (sizeof pick - 1)];
+    }
+    s.feed(junk);
+    s.resize(5, 3);
+    s.feed(junk);
+    EXPECT_GE(s.cursorRow(), 0);
+    EXPECT_LT(s.cursorRow(), s.rows());
+    EXPECT_LT(s.cursorCol(), s.cols());
+}

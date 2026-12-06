@@ -23,6 +23,8 @@
 #include "xkit/clipboard.h"
 #include "shared/protocol.h"
 #include "shared/logger.h"
+#include "xrender/font_manager.h"
+#include "vt.h"
 #include <iostream>
 #include <vector>
 #include <string>
@@ -165,148 +167,427 @@ static void renameSession(uint32_t id, const std::string& name) {
 }
 
 // ── TerminalWidget ────────────────────────────────────────────────────────────
-// Dumb display: accumulates text from OutputChunk broadcasts, sends
-// key input as SendInput XBus calls.  No embedded PTY.
+// A session's screen: the emulator (vt.h) fed with its output, sending what's typed
+// (and the emulator's answers) back as SendInput calls. The PTY is the service's.
 
 class TerminalWidget : public Widget {
 public:
-    static constexpr uint16_t kCols    = 80;
-    static constexpr uint16_t kRows    = 24;
-    static constexpr size_t   kMaxLines = 500;
-
     explicit TerminalWidget(uint32_t session_id) noexcept
-        : session_id_(session_id) {}
+        : session_id_(session_id), screen_(80, 24) {}
 
     uint32_t sessionId() const noexcept { return session_id_; }
 
     void appendOutput(const uint8_t* data, size_t n) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (size_t i = 0; i < n; ++i) {
-            char c = static_cast<char>(data[i]);
-            if (c == '\n') {
-                lines_.push_back(std::move(current_line_));
-                current_line_.clear();
-                if (lines_.size() > kMaxLines)
-                    lines_.pop_front();
-            } else {
-                current_line_ += c;
-            }
+        std::string replies;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            screen_.feed(std::string_view(reinterpret_cast<const char*>(data), n));
+            replies = screen_.takeReplies();
+            // New output brings a scrolled-back view down to it.
+            if (scroll_back_ != 0) scroll_back_ = 0;
         }
+        // (The program asked: where's the cursor, what are you, what colour's the
+        // background. Claude Code and the like wait for these before drawing.)
+        if (!replies.empty()) sendInput(session_id_, replies.data(), replies.size());
+        XApplication::requestFrame();
     }
 
+    // The screen as text (copying).
     std::string getOutput() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        std::string raw;
-        raw.reserve(lines_.size() * 42);
-        for (const auto& line : lines_) { raw += line; raw += '\n'; }
-        if (!current_line_.empty()) raw += current_line_;
-        return stripAnsi(raw);
+        return screen_.text();
     }
 
-    void sendKey(char c) noexcept {
-        sendInput(session_id_, &c, 1);
+    void sendKey(char c) noexcept { sendInput(session_id_, &c, 1); }
+    void sendSeq(const char* s, size_t n) noexcept { sendInput(session_id_, s, n); }
+    void sendText(const std::string& s) noexcept { if (!s.empty()) sendInput(session_id_, s.data(), s.size()); }
+
+    // Under the lock: the screen, to read or resize.
+    template <typename F> auto withScreen(F&& f) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return f(screen_, scroll_back_);
     }
-    void sendSeq(const char* s, size_t n) noexcept {
-        sendInput(session_id_, s, n);
+    template <typename F> auto withScreenMut(F&& f) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return f(screen_, scroll_back_);
     }
 
     [[nodiscard]] std::shared_ptr<Element> createElement() noexcept override;
 
 private:
-    static std::string stripAnsi(const std::string& s) noexcept {
-        std::string out;
-        out.reserve(s.size());
-        size_t i = 0;
-        while (i < s.size()) {
-            if (s[i] == '\x1b') {
-                ++i;
-                if (i < s.size() && s[i] == '[') {
-                    ++i;
-                    while (i < s.size() && !std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
-                    if (i < s.size()) ++i;
-                } else if (i < s.size() && s[i] == ']') {
-                    ++i;
-                    while (i < s.size() && s[i] != '\x07' && s[i] != '\x1b') ++i;
-                    if (i < s.size()) ++i;
-                } else {
-                    if (i < s.size()) ++i;
-                }
-                continue;
-            }
-            char c = s[i++];
-            if (c == '\n' || c == '\r' || (c >= 32 && c != 127))
-                out += c;
-        }
-        return out;
-    }
-
     uint32_t session_id_;
     mutable std::mutex mutex_;
-    std::deque<std::string> lines_;
-    std::string current_line_;
+    fbx::term::Screen screen_;
+    int scroll_back_ = 0;   // lines of the scrollback shown above the screen
 };
 
-// The visible terminal text: the newest lines that fit the pane, one RenderText
-// per line, top to bottom. (A single RenderText drew the whole scrollback on
-// one line — it doesn't break at '\n'.)
-class RenderTermLines : public RenderNode {
+// The palette: xterm's 256 colours, the first 16 a little softer than VGA's.
+static Color paletteColor(uint8_t i) {
+    static const uint32_t kBase[16] = {
+        0x1c1c1f, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd0d0d0,
+        0x5c6370, 0xff7b86, 0xb5e890, 0xffd68a, 0x80c4ff, 0xe09cf2, 0x76d6e2, 0xffffff,
+    };
+    uint32_t rgb;
+    if (i < 16) {
+        rgb = kBase[i];
+    } else if (i < 232) {
+        const int k = i - 16;
+        const auto level = [](int v) { return v == 0 ? 0 : 55 + v * 40; };
+        rgb = (static_cast<uint32_t>(level(k / 36)) << 16) | (static_cast<uint32_t>(level(k / 6 % 6)) << 8) | static_cast<uint32_t>(level(k % 6));
+    } else {
+        const uint32_t g = 8 + (i - 232) * 10;
+        rgb = (g << 16) | (g << 8) | g;
+    }
+    return Color{((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, 1.0f};
+}
+
+static constexpr Color kDefaultFg{0.902f, 0.902f, 0.902f, 1.0f};   // (what OSC 10 answers)
+static constexpr Color kDefaultBg{0.078f, 0.078f, 0.090f, 1.0f};   // (and OSC 11)
+
+static Color resolve(const fbx::term::Color& c, bool fg) {
+    using K = fbx::term::Color::Kind;
+    if (c.kind == K::Indexed) return paletteColor(c.index);
+    if (c.kind == K::Rgb) return Color{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, 1.0f};
+    return fg ? kDefaultFg : kDefaultBg;
+}
+
+// A screen line's text, for what reads the screen (accessibility, UI tests): it draws
+// nothing, the grid does.
+class RenderTermRowText : public RenderNode {
+public:
+    void setText(std::string t) noexcept { text_ = std::move(t); }
+    [[nodiscard]] std::string visibleText() const override { return text_; }
+    [[nodiscard]] Size performLayout(const Constraints& c) noexcept override { return c.clamp({0, 0}); }
+    void paintSelf(fbx::xrender::DisplayList&, Offset) noexcept override {}
+
+private:
+    std::string text_;
+};
+
+// The terminal drawn as a grid of cells: each run of one style as one piece of text
+// at its column (ASCII in the monospace face lines up by itself; anything else goes
+// a character at a time, at its own cell, so wide ones take exactly two).
+class RenderTermGrid : public RenderNode {
 public:
     static constexpr float kFontSize = 13.0f;
     static constexpr float kLineH    = 17.0f;
     static constexpr float kPad      = 6.0f;
 
-    void setLines(std::vector<std::string> lines) noexcept {
-        if (lines != lines_) { lines_ = std::move(lines); rebuild_ = true; }
+    struct Snapshot {
+        std::vector<fbx::term::Line> lines;
+        int cursor_row = 0, cursor_col = 0;
+        bool cursor_visible = true;
+    };
+
+    void setSnapshot(Snapshot s) noexcept {
+        snap_ = std::move(s);
+        // A text node for each line, for whatever reads the screen.
+        while (children().size() < snap_.lines.size()) addChild(std::make_shared<RenderTermRowText>());
+        while (children_.size() > snap_.lines.size()) children_.pop_back();
+        for (size_t r = 0; r < snap_.lines.size(); ++r) {
+            std::string t;
+            for (const fbx::term::Cell& c : snap_.lines[r])
+                if (c.width != 0) appendUtf8(t, c.ch);
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            auto row = std::static_pointer_cast<RenderTermRowText>(children()[r]);
+            row->setText(std::move(t));
+            row->setOffset({kPad, kPad + static_cast<float>(r) * kLineH});
+        }
     }
+    [[nodiscard]] float cellWidth() const noexcept {
+        if (cell_w_ <= 0) cell_w_ = std::max(1.0f, fbx::xrender::FontManager::measureText("MMMMMMMMMM", kFontSize, "monospace",
+                                                                                             fbx::xrender::FontWeight::Regular,
+                                                                                             fbx::xrender::FontStyle::Normal) / 10.0f);
+        return cell_w_;
+    }
+    // How many columns and rows fit, as last laid out.
+    [[nodiscard]] int fitCols() const noexcept { return fit_cols_; }
+    [[nodiscard]] int fitRows() const noexcept { return fit_rows_; }
 
     [[nodiscard]] Size performLayout(const Constraints& c) noexcept override {
-        const float w = c.max_width_;
-        const float h = c.max_height_ < 50000.0f ? c.max_height_
-                                                 : kPad * 2 + kLineH * static_cast<float>(lines_.size());
-        const size_t fit = std::max<size_t>(1, static_cast<size_t>((h - kPad * 2) / kLineH));
-        const size_t first = lines_.size() > fit ? lines_.size() - fit : 0;
-        if (rebuild_ || first != first_) {
-            clearChildren();
-            for (size_t i = first; i < lines_.size(); ++i) {
-                auto line = std::make_shared<RenderText>(lines_[i], kFontSize);
-                line->setFontFamily("monospace");   // columns line up
-                addChild(line);
-            }
-            first_ = first;
-            rebuild_ = false;
-        }
-        float y = kPad;
-        for (const auto& line : children()) {
-            (void)line->layout({0.0f, std::max(0.0f, w - kPad * 2), 0.0f, kLineH});
-            line->setOffset({kPad, y});
-            y += kLineH;
-        }
+        // (A flex parent gives the space it grew it to as the minimum, the maximum
+        // unbounded: that minimum, then.)
+        const float w = c.max_width_ < 50000.0f ? c.max_width_ : std::max(c.min_width_, 800.0f);
+        const float h = c.max_height_ < 50000.0f ? c.max_height_ : std::max(c.min_height_, 400.0f);
+        fit_cols_ = std::max(2, static_cast<int>((w - kPad * 2) / cellWidth()));
+        fit_rows_ = std::max(2, static_cast<int>((h - kPad * 2) / kLineH));
+        for (const auto& child : children()) (void)child->layout({0, 0, 0, 0});
         return c.clamp({w, h});
     }
-    void paintSelf(fbx::xrender::DisplayList&, Offset) noexcept override {}
+
+    void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
+        rect(dl, at.x_, at.y_, size_.width_, size_.height_, kDefaultBg);
+        const float cw = cellWidth();
+        for (size_t r = 0; r < snap_.lines.size(); ++r) {
+            const fbx::term::Line& line = snap_.lines[r];
+            const float y = at.y_ + kPad + static_cast<float>(r) * kLineH;
+            const auto cellX = [&](size_t col) { return at.x_ + kPad + static_cast<float>(col) * cw; };
+            // Backgrounds, a run of one colour at a time.
+            for (size_t col = 0; col < line.size();) {
+                const Color bg = cellColors(line[col], static_cast<int>(r), static_cast<int>(col)).second;
+                size_t end = col + 1;
+                while (end < line.size() && sameColor(cellColors(line[end], static_cast<int>(r), static_cast<int>(end)).second, bg)) ++end;
+                if (!sameColor(bg, kDefaultBg)) rect(dl, cellX(col), y, cw * static_cast<float>(end - col), kLineH, bg);
+                col = end;
+            }
+            // Text: runs of plain cells of one style, wide or other characters alone.
+            for (size_t col = 0; col < line.size();) {
+                const fbx::term::Cell& cell = line[col];
+                if (cell.width == 0 || cell.ch == U' ' || (cell.style.attrs & fbx::term::kHidden)) { ++col; continue; }
+                const bool ascii = cell.ch < 0x80 && cell.width == 1;
+                std::string text;
+                size_t end = col;
+                if (ascii) {
+                    while (end < line.size() && line[end].width == 1 && line[end].ch < 0x80 && line[end].style == cell.style &&
+                           !cursorAt(static_cast<int>(r), static_cast<int>(end)) && !(cursorAt(static_cast<int>(r), static_cast<int>(col)) && end > col)) {
+                        text += static_cast<char>(line[end].ch);
+                        ++end;
+                    }
+                } else {
+                    appendUtf8(text, cell.ch);
+                    end = col + cell.width;
+                }
+                const Color fg = cellColors(cell, static_cast<int>(r), static_cast<int>(col)).first;
+                // Box drawing and block elements, drawn to the cell's edges so they join
+                // up across cells and rows (a font's glyphs leave gaps: Claude Code's
+                // input box, its banner's pixel art).
+                if (!ascii && drawShape(dl, cellX(col), y, cw, kLineH, cell.ch, fg)) {
+                    col = std::max(end, col + 1);
+                    continue;
+                }
+                textAt(dl, cellX(col), y + (kLineH - kFontSize) / 2 - 1, text, fg, cell.style.attrs);
+                if (cell.style.attrs & fbx::term::kUnderline) rect(dl, cellX(col), y + kLineH - 3, cw * static_cast<float>(end - col), 1, fg);
+                if (cell.style.attrs & fbx::term::kStrike) rect(dl, cellX(col), y + kLineH / 2, cw * static_cast<float>(end - col), 1, fg);
+                col = std::max(end, col + 1);
+            }
+        }
+    }
 
 private:
-    std::vector<std::string> lines_;
-    size_t first_ = 0;
-    bool   rebuild_ = true;
+    bool cursorAt(int r, int c) const { return snap_.cursor_visible && r == snap_.cursor_row && c == snap_.cursor_col; }
+    // A cell's colours, inverse and the cursor (a block) taken in.
+    std::pair<Color, Color> cellColors(const fbx::term::Cell& cell, int r, int c) const {
+        Color fg = resolve(cell.style.fg, true), bg = resolve(cell.style.bg, false);
+        // Bold with one of the first 8 colours brightens it, as xterm does.
+        if ((cell.style.attrs & fbx::term::kBold) && cell.style.fg.kind == fbx::term::Color::Indexed && cell.style.fg.index < 8)
+            fg = paletteColor(cell.style.fg.index + 8);
+        if (cell.style.attrs & fbx::term::kInverse) std::swap(fg, bg);
+        if (cell.style.attrs & fbx::term::kDim) fg.a = 0.6f;
+        const bool cursor = cursorAt(r, c) || (cell.width == 0 && c > 0 && cursorAt(r, c - 1));
+        if (cursor) {
+            Color block = fg;
+            block.a = 1.0f;
+            return {bg.a > 0 ? Color{bg.r, bg.g, bg.b, 1.0f} : kDefaultBg, block};
+        }
+        return {fg, bg};
+    }
+    // A box-drawing or block character drawn as rectangles in its cell; false for others.
+    static bool drawShape(fbx::xrender::DisplayList& dl, float x, float y, float w, float h, char32_t ch, const Color& fg) {
+        if (ch >= 0x2580 && ch <= 0x259F) {
+            const auto fill = [&](float fx, float fy, float fw, float fh, float alpha = 1.0f) {
+                Color c = fg;
+                c.a *= alpha;
+                rect(dl, x + fx * w, y + fy * h, fw * w, fh * h, c);
+            };
+            switch (ch) {
+                case 0x2580: fill(0, 0, 1, 0.5f); return true;
+                case 0x2588: fill(0, 0, 1, 1); return true;
+                case 0x2590: fill(0.5f, 0, 0.5f, 1); return true;
+                case 0x2591: fill(0, 0, 1, 1, 0.25f); return true;
+                case 0x2592: fill(0, 0, 1, 1, 0.5f); return true;
+                case 0x2593: fill(0, 0, 1, 1, 0.75f); return true;
+                case 0x2594: fill(0, 0, 1, 0.125f); return true;
+                case 0x2595: fill(0.875f, 0, 0.125f, 1); return true;
+                default: break;
+            }
+            if (ch >= 0x2581 && ch <= 0x2587) {   // lower 1/8 .. 7/8
+                const float k = static_cast<float>(ch - 0x2580) / 8.0f;
+                fill(0, 1 - k, 1, k);
+                return true;
+            }
+            if (ch >= 0x2589 && ch <= 0x258F) {   // left 7/8 .. 1/8
+                const float k = static_cast<float>(0x2590 - ch) / 8.0f;
+                fill(0, 0, k, 1);
+                return true;
+            }
+            // Quadrants: upper-left 1, upper-right 2, lower-left 4, lower-right 8.
+            static const uint8_t kQuads[] = {4, 8, 1, 1 | 4 | 8, 1 | 8, 1 | 2 | 4, 1 | 2 | 8, 2, 2 | 4, 2 | 4 | 8};
+            const uint8_t q = kQuads[ch - 0x2596];
+            if (q & 1) fill(0, 0, 0.5f, 0.5f);
+            if (q & 2) fill(0.5f, 0, 0.5f, 0.5f);
+            if (q & 4) fill(0, 0.5f, 0.5f, 0.5f);
+            if (q & 8) fill(0.5f, 0.5f, 0.5f, 0.5f);
+            return true;
+        }
+        if (ch < 0x2500 || ch > 0x257F) return false;
+        // Arms from the middle to the edges: up, down, left, right; 1 light, 2 heavy,
+        // 3 double.
+        struct Arms { char16_t ch; uint8_t up, down, left, right; };
+        static const Arms kArms[] = {
+            {0x2500, 0, 0, 1, 1}, {0x2501, 0, 0, 2, 2}, {0x2502, 1, 1, 0, 0}, {0x2503, 2, 2, 0, 0},
+            {0x250C, 0, 1, 0, 1}, {0x250F, 0, 2, 0, 2}, {0x2510, 0, 1, 1, 0}, {0x2513, 0, 2, 2, 0},
+            {0x2514, 1, 0, 0, 1}, {0x2517, 2, 0, 0, 2}, {0x2518, 1, 0, 1, 0}, {0x251B, 2, 0, 2, 0},
+            {0x251C, 1, 1, 0, 1}, {0x2523, 2, 2, 0, 2}, {0x2524, 1, 1, 1, 0}, {0x252B, 2, 2, 2, 0},
+            {0x252C, 0, 1, 1, 1}, {0x2533, 0, 2, 2, 2}, {0x2534, 1, 0, 1, 1}, {0x253B, 2, 0, 2, 2},
+            {0x253C, 1, 1, 1, 1}, {0x254B, 2, 2, 2, 2},
+            {0x2550, 0, 0, 3, 3}, {0x2551, 3, 3, 0, 0}, {0x2554, 0, 3, 0, 3}, {0x2557, 0, 3, 3, 0},
+            {0x255A, 3, 0, 0, 3}, {0x255D, 3, 0, 3, 0}, {0x2560, 3, 3, 0, 3}, {0x2563, 3, 3, 3, 0},
+            {0x2566, 0, 3, 3, 3}, {0x2569, 3, 0, 3, 3}, {0x256C, 3, 3, 3, 3},
+            {0x256D, 0, 1, 0, 1}, {0x256E, 0, 1, 1, 0}, {0x256F, 1, 0, 1, 0}, {0x2570, 1, 0, 0, 1},
+            {0x2574, 0, 0, 1, 0}, {0x2575, 1, 0, 0, 0}, {0x2576, 0, 0, 0, 1}, {0x2577, 0, 1, 0, 0},
+            {0x2578, 0, 0, 2, 0}, {0x2579, 2, 0, 0, 0}, {0x257A, 0, 0, 0, 2}, {0x257B, 0, 2, 0, 0},
+        };
+        const Arms* a = nullptr;
+        for (const Arms& e : kArms)
+            if (e.ch == ch) a = &e;
+        if (!a) return false;   // (dashed lines and the rest: the font's)
+        const float t1 = std::max(1.0f, std::round(w / 8.0f)), t2 = t1 * 2;
+        const float cx = std::floor(x + w / 2), cy = std::floor(y + h / 2);
+        const auto thick = [&](uint8_t k) { return k == 2 ? t2 : t1; };
+        // Each arm reaches the middle and overlaps the crossing one, so corners close.
+        const auto vertical = [&](uint8_t k, float y0, float y1) {
+            if (!k) return;
+            if (k == 3) {
+                rect(dl, cx - t1 - t1 / 2, y0, t1, y1 - y0, fg);
+                rect(dl, cx + t1 / 2, y0, t1, y1 - y0, fg);
+            } else {
+                rect(dl, cx - thick(k) / 2, y0, thick(k), y1 - y0, fg);
+            }
+        };
+        const auto horizontal = [&](uint8_t k, float x0, float x1) {
+            if (!k) return;
+            if (k == 3) {
+                rect(dl, x0, cy - t1 - t1 / 2, x1 - x0, t1, fg);
+                rect(dl, x0, cy + t1 / 2, x1 - x0, t1, fg);
+            } else {
+                rect(dl, x0, cy - thick(k) / 2, x1 - x0, thick(k), fg);
+            }
+        };
+        const float reach_v = std::max(thick(a->left), thick(a->right)) / 2 + (a->left == 3 || a->right == 3 ? t1 : 0);
+        const float reach_h = std::max(thick(a->up), thick(a->down)) / 2 + (a->up == 3 || a->down == 3 ? t1 : 0);
+        vertical(a->up, y, cy + (a->left || a->right ? reach_v : 0));
+        vertical(a->down, cy - (a->left || a->right ? reach_v : 0), y + h);
+        horizontal(a->left, x, cx + (a->up || a->down ? reach_h : 0));
+        horizontal(a->right, cx - (a->up || a->down ? reach_h : 0), x + w);
+        return true;
+    }
+    static bool sameColor(const Color& a, const Color& b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; }
+    static void rect(fbx::xrender::DisplayList& dl, float x, float y, float w, float h, const Color& c) {
+        fbx::shared::RectData d{.x_ = x, .y_ = y, .width_ = w, .height_ = h, .r_ = c.r, .g_ = c.g, .b_ = c.b, .a_ = c.a,
+                                .border_radius_ = 0, .shadow_blur_ = 0, .shadow_alpha_ = 0};
+        dl.addCommand(fbx::shared::CommandType::DrawRect, {reinterpret_cast<const uint8_t*>(&d), sizeof(d)});
+    }
+    static void textAt(fbx::xrender::DisplayList& dl, float x, float y, const std::string& text, const Color& c, uint16_t attrs) {
+        fbx::shared::TextData td{};
+        td.x_ = x;
+        td.y_ = y;
+        td.font_size_ = kFontSize;
+        td.r_ = c.r; td.g_ = c.g; td.b_ = c.b; td.a_ = c.a;
+        td.string_length_ = static_cast<uint32_t>(text.size());
+        td.font_weight_ = (attrs & fbx::term::kBold) ? 700 : 400;
+        td.font_style_ = (attrs & fbx::term::kItalic) ? 1 : 0;
+        std::memcpy(td.font_family_, "monospace", 10);
+        std::vector<uint8_t> payload(sizeof(td) + text.size());
+        std::memcpy(payload.data(), &td, sizeof(td));
+        std::memcpy(payload.data() + sizeof(td), text.data(), text.size());
+        dl.addCommand(fbx::shared::CommandType::DrawText, payload);
+    }
+    static void appendUtf8(std::string& out, char32_t c) {
+        if (c < 0x80) { out += static_cast<char>(c); return; }
+        if (c < 0x800) { out += static_cast<char>(0xC0 | (c >> 6)); out += static_cast<char>(0x80 | (c & 0x3F)); return; }
+        if (c < 0x10000) {
+            out += static_cast<char>(0xE0 | (c >> 12));
+        } else {
+            out += static_cast<char>(0xF0 | (c >> 18));
+            out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+        }
+        out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (c & 0x3F));
+    }
+
+    Snapshot snap_;
+    mutable float cell_w_ = 0;
+    int fit_cols_ = 80, fit_rows_ = 24;
 };
 
-// The screen lines of terminal output: split at '\n'; within a line a '\r'
-// returns to the start, so only the text after the last one with content
-// shows (the shell redraws its prompt that way).
-static std::vector<std::string> screenLines(const std::string& out) {
-    std::vector<std::string> lines;
-    size_t start = 0;
-    while (start <= out.size()) {
-        size_t nl = out.find('\n', start);
-        if (nl == std::string::npos) nl = out.size();
-        std::string line = out.substr(start, nl - start);
-        while (!line.empty() && line.back() == '\r') line.pop_back();
-        if (auto cr = line.rfind('\r'); cr != std::string::npos) line = line.substr(cr + 1);
-        lines.push_back(std::move(line));
-        start = nl + 1;
+// What a key sends, as xterm does: cursor keys by the application-cursor mode, with
+// modifiers as ";m" (1 + Shift 1, Alt 2, Ctrl 4), function keys, Ctrl and Alt on
+// characters. Empty for keys it doesn't know.
+static std::string keyBytes(int key, int32_t ch, uint32_t mods, bool app_cursor) {
+    const bool shift = mods & 1, ctrl = mods & 2, alt = mods & 4;
+    const int m = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    const auto cursor = [&](char final) -> std::string {
+        if (m > 1) return std::string("\x1b[1;") + std::to_string(m) + final;
+        return std::string(app_cursor ? "\x1bO" : "\x1b[") + final;
+    };
+    const auto tilde = [&](int n) -> std::string {
+        return "\x1b[" + std::to_string(n) + (m > 1 ? ";" + std::to_string(m) : std::string()) + "~";
+    };
+    switch (key) {
+        case 103: return cursor('A');
+        case 108: return cursor('B');
+        case 106: return cursor('C');
+        case 105: return cursor('D');
+        case 102: return cursor('H');
+        case 107: return cursor('F');
+        case 110: return tilde(2);    // Insert
+        case 111: return tilde(3);    // Delete
+        case 104: return tilde(5);    // Page Up
+        case 109: return tilde(6);    // Page Down
+        case 59: return m > 1 ? "\x1b[1;" + std::to_string(m) + "P" : "\x1bOP";   // F1-F4
+        case 60: return m > 1 ? "\x1b[1;" + std::to_string(m) + "Q" : "\x1bOQ";
+        case 61: return m > 1 ? "\x1b[1;" + std::to_string(m) + "R" : "\x1bOR";
+        case 62: return m > 1 ? "\x1b[1;" + std::to_string(m) + "S" : "\x1bOS";
+        case 63: return tilde(15);
+        case 64: return tilde(17);
+        case 65: return tilde(18);
+        case 66: return tilde(19);
+        case 67: return tilde(20);
+        case 68: return tilde(21);
+        case 87: return tilde(23);
+        case 88: return tilde(24);
+        case 1: return alt ? "\x1b\x1b" : "\x1b";
+        case 14: return ctrl ? "\x08" : alt ? "\x1b\x7f" : "\x7f";            // Backspace
+        case 15: return shift ? "\x1b[Z" : "\t";                              // Tab
+        // Enter; with Shift or Alt it's Meta-Enter, a new line in Claude Code's prompt
+        // (and most line editors) rather than sending it.
+        case 28: case 96: return (shift || alt) ? "\x1b\r" : "\r";
+        default: break;
     }
-    return lines;
+    if (ch <= 0) return {};
+    std::string out;
+    if (ctrl) {
+        // Ctrl with a letter or one of @[\]^_ (and space): the C0 control.
+        char32_t c = static_cast<char32_t>(ch);
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if ((c >= '@' && c <= '_') || c == ' ' || c == '?') {
+            const char b = c == ' ' ? 0 : c == '?' ? 0x7f : static_cast<char>(c & 0x1f);
+            if (alt) out += '\x1b';
+            out += b;
+            return out;
+        }
+    }
+    if (alt) out += '\x1b';
+    const char32_t c = static_cast<char32_t>(ch);
+    if (c < 0x80) out += static_cast<char>(c);
+    else if (c < 0x800) { out += static_cast<char>(0xC0 | (c >> 6)); out += static_cast<char>(0x80 | (c & 0x3F)); }
+    else if (c < 0x10000) { out += static_cast<char>(0xE0 | (c >> 12)); out += static_cast<char>(0x80 | ((c >> 6) & 0x3F)); out += static_cast<char>(0x80 | (c & 0x3F)); }
+    else { out += static_cast<char>(0xF0 | (c >> 18)); out += static_cast<char>(0x80 | ((c >> 12) & 0x3F)); out += static_cast<char>(0x80 | ((c >> 6) & 0x3F)); out += static_cast<char>(0x80 | (c & 0x3F)); }
+    return out;
+}
+
+// Pasted text as a program wants it: newlines as Enter (\r), and inside the
+// bracketed-paste markers when it asked for them (so a paste isn't run line by line;
+// an end marker inside the text is taken out, or it could end the paste early).
+static std::string pasteBytes(std::string text, bool bracketed) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+        out += text[i] == '\n' ? '\r' : text[i];
+    }
+    if (!bracketed) return out;
+    for (size_t at; (at = out.find("\x1b[201~")) != std::string::npos;) out.erase(at, 6);
+    return "\x1b[200~" + out + "\x1b[201~";
 }
 
 class TerminalElement : public Element {
@@ -314,10 +595,10 @@ public:
     explicit TerminalElement(std::shared_ptr<TerminalWidget> widget)
     {
         widget_ = std::move(widget);
-        lines_node_ = std::make_shared<RenderTermLines>();
+        grid_ = std::make_shared<RenderTermGrid>();
         // The terminal grid is an editable text surface — show the I-beam.
-        lines_node_->setCursor(CursorShape::Text);
-        renderNode_ = std::static_pointer_cast<RenderNode>(lines_node_);
+        grid_->setCursor(CursorShape::Text);
+        renderNode_ = std::static_pointer_cast<RenderNode>(grid_);
     }
 
     void mount(std::shared_ptr<Element> parent) noexcept override {
@@ -336,8 +617,37 @@ public:
     void unmount() noexcept override { parent_.reset(); }
 
     void syncState() noexcept override {
+        Element::syncState();
         auto term = std::static_pointer_cast<TerminalWidget>(widget_);
-        lines_node_->setLines(screenLines(term->getOutput()));
+        grid_->setFlexGrow(term->flexGrow());   // (it fills the pane, below the label)
+        // The pane's size, as last laid out, is the screen's (and the PTY's).
+        const int cols = grid_->fitCols(), rows = grid_->fitRows();
+        const bool resized = term->withScreenMut([&](fbx::term::Screen& s, int&) {
+            if (s.cols() == cols && s.rows() == rows) return false;
+            s.resize(cols, rows);
+            return true;
+        });
+        if (resized && g_xbus && term->sessionId()) {
+            TerminalResizeRequest req{};
+            req.session_id_ = term->sessionId();
+            req.cols_ = static_cast<uint16_t>(cols);
+            req.rows_ = static_cast<uint16_t>(rows);
+            g_xbus->Call("com.freebsdx.Terminal", static_cast<uint32_t>(TerminalOpcode::ResizeSession),
+                         {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
+        }
+        RenderTermGrid::Snapshot snap = term->withScreen([](const fbx::term::Screen& s, int back) {
+            RenderTermGrid::Snapshot out;
+            const auto& history = s.scrollback();
+            back = std::min<int>(back, static_cast<int>(history.size()));
+            for (int i = static_cast<int>(history.size()) - back; i < static_cast<int>(history.size()); ++i)
+                out.lines.push_back(history[static_cast<size_t>(i)]);
+            for (int r = 0; r < s.rows() && static_cast<int>(out.lines.size()) < s.rows(); ++r) out.lines.push_back(s.line(r));
+            out.cursor_row = s.cursorRow() + back;
+            out.cursor_col = s.cursorCol();
+            out.cursor_visible = s.cursorVisible() && back == 0;
+            return out;
+        });
+        grid_->setSnapshot(std::move(snap));
     }
 
     [[nodiscard]] bool handleEvent(const InputMessage& ev) noexcept override {
@@ -346,6 +656,25 @@ public:
         // Mouse-button state is in char_value_ (value_b_ holds the cursor position).
         if (ev.type_ == InputEventType::MouseButton && ev.char_value_ != 0) {
             XApplication::requestFocus(shared_from_this());
+            return true;
+        }
+        // The wheel: back through the scrollback; on a full-screen program's
+        // alternate screen (no scrollback there), the arrow keys, as xterm does.
+        if (ev.type_ == InputEventType::MouseWheel) {
+            const int steps = ev.value_b_ > 0 ? 3 : ev.value_b_ < 0 ? -3 : 0;
+            if (!steps) return true;
+            std::string keys;
+            term->withScreenMut([&](fbx::term::Screen& s, int& back) {
+                if (s.altScreen()) {
+                    const std::string up = s.appCursorKeys() ? "\x1bOA" : "\x1b[A", down = s.appCursorKeys() ? "\x1bOB" : "\x1b[B";
+                    for (int i = 0; i < std::abs(steps); ++i) keys += steps < 0 ? up : down;
+                } else {
+                    back = std::clamp(back - steps, 0, static_cast<int>(s.scrollback().size()));
+                }
+                return 0;
+            });
+            term->sendText(keys);
+            XApplication::requestFrame();
             return true;
         }
         if (ev.type_ != InputEventType::KeyPress || ev.value_b_ == 0)
@@ -364,11 +693,24 @@ public:
         // Ctrl+Shift+V — paste
         if (ctrl && shift && key == 47) {
             if (auto* bus = XApplication::getBus()) {
-                uint32_t sid = term->sessionId();
-                Clipboard::getString(*bus, [sid](const std::string& text) {
-                    sendInput(sid, text.c_str(), text.size());
+                std::weak_ptr<TerminalWidget> weak = term;
+                Clipboard::getString(*bus, [weak](const std::string& text) {
+                    auto t = weak.lock();
+                    if (!t) return;
+                    const bool bracketed = t->withScreen([](const fbx::term::Screen& s, int) { return s.bracketedPaste(); });
+                    t->sendText(pasteBytes(text, bracketed));
                 });
             }
+            return true;
+        }
+        // Shift+Page Up/Down: the scrollback, a screen at a time.
+        if (shift && !ctrl && (key == 104 || key == 109)) {
+            term->withScreenMut([&](fbx::term::Screen& s, int& back) {
+                if (!s.altScreen())
+                    back = std::clamp(back + (key == 104 ? 1 : -1) * std::max(1, s.rows() - 1), 0, static_cast<int>(s.scrollback().size()));
+                return 0;
+            });
+            XApplication::requestFrame();
             return true;
         }
         // Ctrl+Shift+N — new session
@@ -409,28 +751,14 @@ public:
             return true;
         }
 
-        // Arrow / special keys
-        if      (key == 1)   { term->sendKey('\x1b'); }
-        else if (key == 14)  { term->sendKey('\x7f'); }
-        else if (key == 15)  { term->sendKey('\t'); }
-        else if (key == 28)  { term->sendKey('\r'); }
-        else if (key == 103) { term->sendSeq("\x1b[A", 3); }
-        else if (key == 108) { term->sendSeq("\x1b[B", 3); }
-        else if (key == 106) { term->sendSeq("\x1b[C", 3); }
-        else if (key == 105) { term->sendSeq("\x1b[D", 3); }
-        else if (key == 102) { term->sendSeq("\x1b[H", 3); }
-        else if (key == 107) { term->sendSeq("\x1b[F", 3); }
-        else if (key == 104) { term->sendSeq("\x1b[5~", 4); }
-        else if (key == 109) { term->sendSeq("\x1b[6~", 4); }
-        else if (key == 111) { term->sendSeq("\x1b[3~", 4); }
-        else if (ev.char_value_ != 0) {
-            if (ctrl && ev.char_value_ >= 'a' && ev.char_value_ <= 'z') {
-                char ctrl_c = static_cast<char>(ev.char_value_ & 0x1F);
-                term->sendKey(ctrl_c);
-            } else {
-                term->sendKey(static_cast<char>(ev.char_value_));
-            }
-        }
+        // Anything else: as xterm sends it, and the view comes back down to the screen.
+        const bool app_cursor = term->withScreenMut([](fbx::term::Screen& s, int& back) {
+            back = 0;
+            return s.appCursorKeys();
+        });
+        const std::string bytes = keyBytes(key, ev.char_value_, ev.modifiers_, app_cursor);
+        if (bytes.empty()) return false;
+        term->sendText(bytes);
         return true;
     }
 
@@ -439,7 +767,7 @@ public:
     }
 
 private:
-    std::shared_ptr<RenderTermLines> lines_node_;
+    std::shared_ptr<RenderTermGrid> grid_;
 };
 
 std::shared_ptr<Element> TerminalWidget::createElement() noexcept {
@@ -709,9 +1037,10 @@ int main(int argc, char** argv) {
 
             // Terminal content
             auto term_w = getOrMakePaneWidget(session_id);
-            auto scroll = std::make_shared<ScrollViewWidget>(term_w);
-            scroll->setFlexGrow(1.0f);
-            col->addChild(scroll);
+            // (Not in a scroll view: the screen is the pane's size, the scrollback the
+            // emulator's, shown by the wheel and Shift+Page Up.)
+            term_w->setFlexGrow(1.0f);
+            col->addChild(term_w);
             return col;
         };
 
