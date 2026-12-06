@@ -181,6 +181,41 @@ TEST(Vt, Osc8Hyperlinks) {
     EXPECT_EQ(s.line(0)[5].link, 0);
 }
 
+// A new width wraps the main screen's lines again; the cursor stays on its character.
+TEST(Vt, ReflowsOnAWidthChange) {
+    Screen s(10, 3);
+    s.feed("abcdefghijKLM");             // wraps after j
+    s.resize(20, 3);
+    EXPECT_EQ(s.lineText(0), "abcdefghijKLM");
+    EXPECT_EQ(s.cursorRow(), 0);
+    EXPECT_EQ(s.cursorCol(), 13);
+    s.resize(5, 3);
+    EXPECT_EQ(s.lineText(0), "abcde");
+    EXPECT_EQ(s.lineText(1), "fghij");
+    EXPECT_EQ(s.lineText(2), "KLM");
+    EXPECT_EQ(s.cursorRow(), 2);
+    EXPECT_EQ(s.cursorCol(), 3);
+}
+
+TEST(Vt, ReflowKeepsAPromptsSpaceAndPushesIntoTheScrollback) {
+    Screen s(20, 2);
+    s.feed("first line\r\nosx% ");
+    s.resize(4, 2);                      // "first line" takes 3 rows, the prompt 2
+    EXPECT_EQ(s.lineText(0), "osx%");
+    EXPECT_EQ(s.cursorRow(), 1);
+    EXPECT_EQ(s.cursorCol(), 1);         // after the prompt's space, wrapped onto row 1
+    EXPECT_EQ(s.scrollback().size(), 3u);
+    EXPECT_EQ(s.textBetween(0, 0, 2, 3), "first line");
+}
+
+TEST(Vt, ReflowLeavesNoSpaceWhereAWideCharacterWrapped) {
+    Screen s(6, 2);
+    s.feed("abcde한");                   // 한 doesn't fit in the last cell: wraps early
+    EXPECT_EQ(s.textBetween(0, 0, 1, 5), "abcde한");
+    s.resize(8, 2);
+    EXPECT_EQ(s.lineText(0), "abcde한");
+}
+
 // A random stream mustn't crash it or leave the cursor off the screen.
 TEST(Vt, SurvivesGarbage) {
     Screen s(13, 7);

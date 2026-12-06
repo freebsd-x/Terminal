@@ -705,6 +705,7 @@ public:
             s.resize(cols, rows);
             return true;
         });
+        if (resized) term->selection.on = false;   // (its rows were the old ones)
         if (resized && g_xbus && term->sessionId()) {
             TerminalResizeRequest req{};
             req.session_id_ = term->sessionId();

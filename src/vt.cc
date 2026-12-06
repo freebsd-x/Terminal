@@ -104,10 +104,123 @@ Cell Screen::blankCell() const {
 
 Line Screen::blankLine() const { return Line(static_cast<size_t>(cols_), blankCell()); }
 
+void Screen::reflowMain(int cols) {
+    Cursor& mc = alt_active_ ? saved_main_ : cur_;
+    const auto plain = [](const Cell& c) { return c == Cell{}; };
+    // The program's lines (rows joined where they wrapped), scrollback first, down to
+    // the last row with anything on it or the cursor; and where the cursor is.
+    int last = std::clamp(mc.row, 0, rows_ - 1);
+    for (int r = rows_ - 1; r > last; --r)
+        if (!std::all_of(main_[static_cast<size_t>(r)].begin(), main_[static_cast<size_t>(r)].end(), plain)) {
+            last = r;
+            break;
+        }
+    std::vector<Line> logical;
+    size_t cur_line = 0, cur_off = 0;
+    bool cursor_in_acc = false;
+    Line acc;
+    const auto take = [&](const Line& l, bool cursor_row) {
+        if (cursor_row) {
+            cur_line = logical.size();
+            cur_off = acc.size() + static_cast<size_t>(std::min(mc.col, static_cast<int>(l.size())));
+            cursor_in_acc = true;
+        }
+        const bool continues = !l.empty() && l.back().wrapped;
+        acc.insert(acc.end(), l.begin(), l.end());
+        if (continues) {
+            acc.back().wrapped = false;
+            return;
+        }
+        size_t keep = acc.size();
+        while (keep > 0 && plain(acc[keep - 1])) --keep;
+        if (cursor_in_acc) keep = std::max(keep, std::min(cur_off, acc.size()));
+        acc.resize(keep);
+        logical.push_back(std::move(acc));
+        acc.clear();
+        cursor_in_acc = false;
+    };
+    for (const Line& l : scrollback_) take(l, false);
+    for (int r = 0; r <= last; ++r) take(main_[static_cast<size_t>(r)], r == mc.row);
+    if (!acc.empty() || cursor_in_acc) {   // (a last row that said it wrapped)
+        logical.push_back(std::move(acc));
+        acc.clear();
+    }
+    // Wrapped again at the new width.
+    std::vector<Line> out;
+    int new_row = 0, new_col = 0;
+    for (size_t i = 0; i < logical.size(); ++i) {
+        const Line& l = logical[i];
+        Line row;
+        const auto finish = [&](bool wrapped) {
+            row.resize(static_cast<size_t>(cols), Cell{});
+            row.back().wrapped = wrapped;
+            out.push_back(std::move(row));
+            row.clear();
+        };
+        size_t pos = 0;
+        while (pos < l.size()) {
+            const Cell& c = l[pos];
+            if (c.width == 0) {   // (a wrap's padding, or a lone half: nothing)
+                if (i == cur_line && pos == cur_off) {
+                    new_row = static_cast<int>(out.size());
+                    new_col = static_cast<int>(row.size());
+                }
+                ++pos;
+                continue;
+            }
+            const size_t need = c.width == 2 ? 2 : 1;
+            if (row.size() + need > static_cast<size_t>(cols)) {
+                if (!row.empty() && need == 2 && row.size() < static_cast<size_t>(cols)) {
+                    Cell pad{};
+                    pad.ch = 0;
+                    pad.width = 0;
+                    row.push_back(pad);
+                }
+                finish(true);
+            }
+            if (i == cur_line && pos == cur_off) {
+                new_row = static_cast<int>(out.size());
+                new_col = static_cast<int>(row.size());
+            }
+            row.push_back(c);
+            if (need == 2) row.push_back(pos + 1 < l.size() ? l[pos + 1] : Cell{});
+            pos += need == 2 ? 2 : 1;
+        }
+        if (i == cur_line && cur_off >= l.size()) {
+            // Past the text (after a prompt's space): as far past where it ends.
+            size_t col = row.size() + (cur_off - l.size());
+            while (col >= static_cast<size_t>(cols)) {
+                finish(true);
+                col -= static_cast<size_t>(cols);
+            }
+            new_row = static_cast<int>(out.size());
+            new_col = static_cast<int>(col);
+        }
+        finish(false);
+    }
+    // The last rows_ on the screen (the cursor's row among them), the rest scrollback.
+    size_t top = out.size() > static_cast<size_t>(rows_) ? out.size() - static_cast<size_t>(rows_) : 0;
+    top = std::min(top, static_cast<size_t>(new_row));
+    scrollback_.assign(std::make_move_iterator(out.begin()), std::make_move_iterator(out.begin() + static_cast<long>(top)));
+    while (scrollback_.size() > kMaxScrollback) {
+        scrollback_.pop_front();
+        ++dropped_;
+    }
+    main_.clear();
+    for (size_t r = top; r < out.size() && main_.size() < static_cast<size_t>(rows_); ++r) main_.push_back(std::move(out[r]));
+    while (main_.size() < static_cast<size_t>(rows_)) main_.push_back(Line(static_cast<size_t>(cols), Cell{}));
+    mc.row = new_row - static_cast<int>(top);
+    mc.col = std::clamp(new_col, 0, cols - 1);
+    mc.pending_wrap = false;
+}
+
 void Screen::resize(int cols, int rows) {
     cols = std::max(1, cols);
     rows = std::max(1, rows);
     if (cols == cols_ && rows == rows_) return;
+    // A new width: the main screen's text wrapped again for it. (The alternate
+    // screen's program draws itself again when told the size.)
+    if (cols != cols_) reflowMain(cols);
     for (std::vector<Line>* screen : {&main_, &alt_}) {
         const bool is_main = screen == &main_;
         const bool shown = is_main != alt_active_;
@@ -306,8 +419,11 @@ void Screen::print(char32_t c) {
     if (w == 2 && cur_.col == cols_ - 1) {
         // No room for both halves: the line wraps first (the last cell stays blank).
         if (autowrap_) {
-            screen[static_cast<size_t>(cur_.row)][static_cast<size_t>(cur_.col)] = blankCell();
-            screen[static_cast<size_t>(cur_.row)].back().wrapped = true;
+            Cell& pad = screen[static_cast<size_t>(cur_.row)][static_cast<size_t>(cur_.col)];
+            pad = blankCell();
+            pad.ch = 0;
+            pad.width = 0;   // (nothing: not a space in the text, copied or reflowed)
+            pad.wrapped = true;
             cur_.col = 0;
             lineFeed();
         } else {
@@ -325,7 +441,7 @@ void Screen::print(char32_t c) {
     const auto unpair = [&](int col) {
         if (col < 0 || col >= cols_) return;
         Cell& cell = line[static_cast<size_t>(col)];
-        if (cell.width == 0 && col > 0) line[static_cast<size_t>(col - 1)] = blankCell();
+        if (cell.width == 0 && col > 0 && line[static_cast<size_t>(col - 1)].width == 2) line[static_cast<size_t>(col - 1)] = blankCell();
         if (cell.width == 2 && col + 1 < cols_) line[static_cast<size_t>(col + 1)] = blankCell();
     };
     unpair(cur_.col);

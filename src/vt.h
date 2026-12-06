@@ -147,6 +147,7 @@ private:
     void scrollUp(int top, int bottom, int n);
     void scrollDown(int top, int bottom, int n);
     void eraseCells(int row, int from, int to);   // [from, to)
+    void reflowMain(int cols);
     void moveTo(int row, int col);
     void setMode(int mode, bool priv, bool on);
     void switchAlt(bool on, bool save_cursor, bool clear);
