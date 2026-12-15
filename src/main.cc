@@ -17,6 +17,7 @@
 //   • Ctrl+Shift+W: close / detach current pane session
 //   • Session rename: double-click tab (TextInputWidget overlay)
 
+#include "shared/ime_text.h"
 #include "xkit/widget.h"
 #include "xkit/application.h"
 #include "xkit/render_node.h"
@@ -314,6 +315,12 @@ public:
     static constexpr float kFontSize = 13.0f;
     static constexpr float kLineH    = 17.0f;
     static constexpr float kPad      = 6.0f;
+
+    // Where the cursor's cell is in the window.
+    [[nodiscard]] Offset cursorAt() const noexcept {
+        const Offset o = getAbsoluteOffset();
+        return {o.x_ + kPad + static_cast<float>(snap_.cursor_col) * cellWidth(), o.y_ + kPad + static_cast<float>(snap_.cursor_row) * kLineH};
+    }
 
     struct Snapshot {
         std::vector<fbx::term::Line> lines;
@@ -781,13 +788,24 @@ public:
     [[nodiscard]] bool handleEvent(const InputMessage& ev) noexcept override {
         auto term = std::static_pointer_cast<TerminalWidget>(widget_);
 
+        // The input method asks where the cursor is. What's before it is the program's, not
+        // ours to replace: only the syllable being composed can turn into Hanja.
+        if (ev.type_ == InputEventType::ImeQuery) {
+            if (auto* bus = XApplication::getBus()) {
+                const Offset at = grid_->cursorAt();
+                IMEContext c{};
+                c.query_ = static_cast<uint32_t>(ev.value_a_);
+                c.x_ = at.x_; c.y_ = at.y_; c.height_ = RenderTermGrid::kLineH;
+                bus->Call("com.freebsdx.IME", static_cast<uint32_t>(IMEOpcode::Context),
+                          {reinterpret_cast<const uint8_t*>(&c), sizeof(c)}, [](const XBusMessage&) {});
+            }
+            return true;
+        }
         // The input method: finished text goes to the program, what's being composed
-        // is shown at the cursor till then. (Up to 8 bytes each: value_a_, value_b_.)
+        // is shown at the cursor till then.
         if (ev.type_ == InputEventType::ImePreedit || ev.type_ == InputEventType::ImeCommit) {
-            const uint32_t len = std::min<uint32_t>(ev.modifiers_, 8u);
-            std::string text(len, '\0');
-            if (len > 0) std::memcpy(text.data(), &ev.value_a_, std::min(len, 4u));
-            if (len > 4) std::memcpy(text.data() + 4, &ev.value_b_, len - 4u);
+            if (!ime_text_.take(ev)) return true;   // (more of it follows)
+            const std::string& text = ime_text_.text();
             if (ev.type_ == InputEventType::ImePreedit) {
                 term->preedit = text;
             } else {
@@ -1245,6 +1263,7 @@ private:
     }
 
     std::shared_ptr<RenderTermGrid> grid_;
+    fbx::shared::ImeText ime_text_;
     bool selecting_ = false, reporting_drag_ = false;
     int clicks_ = 0, last_row_ = -1, last_col_ = -1;
     uint64_t anchor_row_ = 0, anchor_end_row_ = 0;   // the word or line a double/triple click took
