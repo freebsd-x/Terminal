@@ -1374,7 +1374,8 @@ int main(int argc, char** argv) {
                         g_primary_id = g_sessions.empty() ? 0 : g_sessions[0].id;
                         if (g_primary_id) attachSession(g_primary_id);
                     }
-                    if (g_secondary_id == sid) {
+                    // (also when the split's other side has just become the main one)
+                    if (g_secondary_id == sid || (g_secondary_id && g_secondary_id == g_primary_id)) {
                         g_secondary_id = 0;
                         g_split = SplitMode::Single;
                     }
@@ -1435,7 +1436,14 @@ int main(int argc, char** argv) {
         auto hsplit_btn = std::make_shared<ButtonWidget>(
             std::make_shared<TextWidget>("⊟ H", 11.0f),
             []() {
-                if (g_sessions.size() < 2 || g_split != SplitMode::Single) return;
+                if (g_sessions.empty()) return;
+                if (g_split != SplitMode::Single) {          // the same two, the other way
+                    if (g_split != SplitMode::Horizontal && g_rebuild_panes) {
+                        g_split = SplitMode::Horizontal;
+                        g_rebuild_panes();
+                    }
+                    return;
+                }
                 // Find a session that is not primary
                 for (const auto& s : g_sessions) {
                     if (s.id != g_primary_id) {
@@ -1468,7 +1476,14 @@ int main(int argc, char** argv) {
         auto vsplit_btn = std::make_shared<ButtonWidget>(
             std::make_shared<TextWidget>("⊞ V", 11.0f),
             []() {
-                if (g_sessions.size() < 2 || g_split != SplitMode::Single) return;
+                if (g_sessions.empty()) return;
+                if (g_split != SplitMode::Single) {          // the same two, the other way
+                    if (g_split != SplitMode::Vertical && g_rebuild_panes) {
+                        g_split = SplitMode::Vertical;
+                        g_rebuild_panes();
+                    }
+                    return;
+                }
                 for (const auto& s : g_sessions) {
                     if (s.id != g_primary_id) {
                         g_secondary_id = s.id;
