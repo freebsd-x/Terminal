@@ -1,7 +1,7 @@
 // Terminal.xapp — tmux-style terminal multiplexer for FreeBSD-X
 //
 // Layout:
-//   Tab bar (32px): [session-1 ×] [session-2 ×] ... [+ New] | [⊟ H] [⊞ V] [✕]
+//   Tab bar, the window's title bar too: [session-1 ×] [session-2 ×] [+ New] ... [⊟ H] [⊞ V] [✕]
 //   Pane area (flex): one or two TerminalWidget panes (H or V split)
 //
 // Features:
@@ -703,6 +703,8 @@ public:
         grid_ = std::make_shared<RenderTermGrid>();
         // The terminal grid is an editable text surface — show the I-beam.
         grid_->setCursor(CursorShape::Text);
+        // Dark in the light theme too: programs pick their colours for that.
+        grid_->setKeepColors(true);
         renderNode_ = std::static_pointer_cast<RenderNode>(grid_);
     }
 
@@ -1291,6 +1293,48 @@ static std::shared_ptr<TerminalWidget> getOrMakePaneWidget(uint32_t session_id) 
 
 // ── Session name helper ───────────────────────────────────────────────────────
 
+// The tab row's height; the desktop draws the window's buttons at its right end.
+constexpr float kTabBarHeight = 40.0f;
+
+// Show a session in the main pane, as a click on its tab does. (The one there before
+// stays attached: what it prints meanwhile is there when it's shown again.)
+static void showSession(uint32_t id) {
+    if (id == 0 || id == g_primary_id) return;
+    if (id == g_secondary_id) std::swap(g_primary_id, g_secondary_id);   // the split's other side
+    else {
+        if (!g_pane_widgets.contains(id)) attachSession(id);
+        g_primary_id = id;
+    }
+    if (g_rebuild_tabs)  g_rebuild_tabs();
+    if (g_rebuild_panes) g_rebuild_panes();
+    if (auto it = g_pane_widgets.find(id); it != g_pane_widgets.end())
+        XApplication::post([w = it->second] { (void)XApplication::focusWidget(w); });
+}
+
+// A tab's width: they share what the row has room for.
+static float tabWidth() {
+    int w = 0, h = 0;
+    XApplication::windowSize(w, h);
+    constexpr float kOthers = 190.0f, kToDragBy = 80.0f;   // the row's buttons, and some empty bar
+    const float room = static_cast<float>(w > 0 ? w : 1200) - XApplication::titleButtonsWidth() - kOthers - kToDragBy;
+    return std::clamp(std::floor(room / static_cast<float>(std::max<size_t>(1, g_sessions.size()))), 56.0f, 180.0f);
+}
+
+// A name cut to about `width` pixels of 12 px text, with "…" if it was longer.
+static std::string shortened(const std::string& name, float width) {
+    float used = 0.0f;
+    size_t fits = 0;   // what still has room for the "…"
+    for (size_t i = 0; i < name.size();) {
+        const auto b = static_cast<unsigned char>(name[i]);
+        const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+        used += len >= 3 ? 12.0f : 7.0f;
+        if (used > width) return name.substr(0, fits) + "…";
+        i = std::min(i + len, name.size());
+        if (used + 12.0f <= width) fits = i;
+    }
+    return name;
+}
+
 static std::string sessionName(uint32_t id) {
     for (const auto& s : g_sessions)
         if (s.id == id) return s.name;
@@ -1312,7 +1356,7 @@ int main(int argc, char** argv) {
     // ── Tab bar container ─────────────────────────────────────────────────────
     auto tab_row = std::make_shared<FlexRow>(
         std::vector<std::shared_ptr<Widget>>{});
-    tab_row->setFixedSize(0.0f, 32.0f);
+    tab_row->setFixedSize(0.0f, kTabBarHeight);
     tab_row->setGap(2.0f);
     tab_row->setPadding(4.0f);
     tab_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -1347,14 +1391,15 @@ int main(int argc, char** argv) {
             bool active = (sess.id == g_primary_id);
             auto tab_bg  = std::make_shared<FlexRow>(
                 std::vector<std::shared_ptr<Widget>>{});
-            tab_bg->setGap(4.0f);
-            tab_bg->setPadding(4.0f);
+            const float width = tabWidth();
+            tab_bg->setFixedSize(width, 32.0f);
             tab_bg->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            tab_bg->setBorderRadius(6.0f);
             tab_bg->setBackgroundColor(active
-                ? Color{0.22f, 0.40f, 0.70f, 1.0f}
-                : Color{0.15f, 0.15f, 0.18f, 1.0f});
+                ? Color{0.24f, 0.25f, 0.29f, 1.0f}
+                : Color{0.14f, 0.14f, 0.17f, 1.0f});
 
-            auto name_lbl = std::make_shared<TextWidget>(sess.name, 11.0f);
+            auto name_lbl = std::make_shared<TextWidget>(shortened(sess.name, width - 40.0f), 12.0f);
             name_lbl->setColor(active ? Color{1.0f,1.0f,1.0f,1.0f}
                                       : Color{0.72f,0.72f,0.72f,1.0f});
 
@@ -1382,10 +1427,13 @@ int main(int argc, char** argv) {
                     if (g_rebuild_tabs)  g_rebuild_tabs();
                     if (g_rebuild_panes) g_rebuild_panes();
                 });
-            close_btn->setFixedSize(18.0f, 18.0f);
+            close_btn->setFixedSize(24.0f, 24.0f);
             close_btn->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.0f});
 
-            tab_bg->addChild(name_lbl);
+            auto name_btn = std::make_shared<ButtonWidget>(name_lbl, [sid]() { showSession(sid); });
+            name_btn->setFixedSize(width - 28.0f, 32.0f);
+            name_btn->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.0f});
+            tab_bg->addChild(name_btn);
             tab_bg->addChild(close_btn);
             tab_row->addChild(tab_bg);
         }
@@ -1404,14 +1452,6 @@ int main(int argc, char** argv) {
             if (auto it = g_pane_widgets.find(g_primary_id); it != g_pane_widgets.end())
                 (void)XApplication::focusWidget(it->second);
         });
-        tab_row->addChild(rename_input);
-
-        // Spacer
-        auto spacer = std::make_shared<FlexRow>(
-            std::vector<std::shared_ptr<Widget>>{});
-        spacer->setFlexGrow(1.0f);
-        tab_row->addChild(spacer);
-
         // "+ New session" button
         auto new_btn = std::make_shared<ButtonWidget>(
             std::make_shared<TextWidget>("+ New", 11.0f),
@@ -1419,7 +1459,6 @@ int main(int argc, char** argv) {
                 createSession("", 80, 24, [](uint32_t id, const std::string& name) {
                     if (!id) return;
                     g_sessions.push_back({id, name, true});
-                    detachSession(g_primary_id);
                     g_primary_id = id;
                     if (g_rebuild_tabs)  g_rebuild_tabs();
                     if (g_rebuild_panes) g_rebuild_panes();
@@ -1428,9 +1467,13 @@ int main(int argc, char** argv) {
         new_btn->setFixedSize(56.0f, 24.0f);
         new_btn->setBackgroundColor(Color{0.20f, 0.22f, 0.26f, 1.0f});
         tab_row->addChild(new_btn);
+        tab_row->addChild(rename_input);   // (hidden, its room is the empty bar's)
 
-        // Separator
-        tab_row->addChild(std::make_shared<Spacer>(8, 0));
+        // The rest of the bar moves the window.
+        auto spacer = std::make_shared<FlexRow>(
+            std::vector<std::shared_ptr<Widget>>{});
+        spacer->setFlexGrow(1.0f);
+        tab_row->addChild(spacer);
 
         // ⊟ Horizontal split
         auto hsplit_btn = std::make_shared<ButtonWidget>(
@@ -1526,7 +1569,10 @@ int main(int argc, char** argv) {
 
         tab_row->addChild(hsplit_btn);
         tab_row->addChild(vsplit_btn);
-        tab_row->addChild(unsplit_btn);
+        if (g_split != SplitMode::Single) tab_row->addChild(unsplit_btn);
+        // The window's own buttons go here.
+        if (const float buttons = XApplication::titleButtonsWidth(); buttons > 0.0f)
+            tab_row->addChild(std::make_shared<Spacer>(buttons, 0));
     };
 
     // ── Rebuild: pane area ────────────────────────────────────────────────────
@@ -1540,7 +1586,7 @@ int main(int argc, char** argv) {
             col->setGap(0.0f);
             col->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 1.0f});
 
-            // Thin pane label bar
+            // Thin pane label bar: which of the two it is (one alone, its tab says)
             auto hdr = std::make_shared<FlexRow>(
                 std::vector<std::shared_ptr<Widget>>{});
             hdr->setFixedSize(0.0f, 18.0f);
@@ -1549,7 +1595,7 @@ int main(int argc, char** argv) {
             auto hdr_lbl = std::make_shared<TextWidget>(name, 10.0f);
             hdr_lbl->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
             hdr->addChild(hdr_lbl);
-            col->addChild(hdr);
+            if (g_split != SplitMode::Single) col->addChild(hdr);
 
             // Terminal content
             auto term_w = getOrMakePaneWidget(session_id);
@@ -1631,11 +1677,14 @@ int main(int argc, char** argv) {
     g_rebuild_tabs();
     g_rebuild_panes();
 
+    XApplication::setTitleBar(kTabBarHeight);
+    XApplication::setOnResize([](int, int) { if (g_rebuild_tabs) g_rebuild_tabs(); });
     return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
                              /*is_shell=*/false,
         [=](XBusClient& xbus) {
             g_xbus = &xbus;
             XApplication::setTitle("Terminal");
+            g_rebuild_tabs();   // (now it's known whether the window's buttons are in it)
 
             // ── List existing sessions from TerminalService ────────────────────
             // (handles Terminal.xapp restart → reattach to live sessions)
