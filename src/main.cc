@@ -1283,6 +1283,34 @@ std::shared_ptr<Element> TerminalWidget::createElement() noexcept {
 // Live TerminalWidget instances indexed by session_id.
 static std::unordered_map<uint32_t, std::shared_ptr<TerminalWidget>> g_pane_widgets;
 
+// The session `sid` is gone (its shell ended): its tab and pane go, the next one is
+// shown. True if it was the last, and the window is closing.
+static bool sessionEnded(uint32_t sid) {
+    const auto was = std::find_if(g_sessions.begin(), g_sessions.end(),
+                                  [sid](const SessionInfo& s) { return s.id == sid; });
+    if (was == g_sessions.end()) return false;   // (another Terminal's)
+    g_sessions.erase(was);
+    g_pane_widgets.erase(sid);
+    if (g_sessions.empty()) {
+        XApplication::closeWindow();
+        return true;
+    }
+    if (g_secondary_id == sid) {
+        g_secondary_id = 0;
+        g_split = SplitMode::Single;
+    }
+    if (g_primary_id == sid) {
+        // The split's other side becomes the whole, else the first tab.
+        g_primary_id = g_secondary_id ? g_secondary_id : g_sessions.front().id;
+        g_secondary_id = 0;
+        g_split = SplitMode::Single;
+        attachSession(g_primary_id);
+    }
+    if (g_rebuild_tabs)  g_rebuild_tabs();
+    if (g_rebuild_panes) g_rebuild_panes();
+    return false;
+}
+
 static std::shared_ptr<TerminalWidget> getOrMakePaneWidget(uint32_t session_id) {
     auto it = g_pane_widgets.find(session_id);
     if (it != g_pane_widgets.end()) return it->second;
@@ -1772,6 +1800,11 @@ int main(int argc, char** argv) {
                 if (bcast.opcode_ ==
                     static_cast<uint32_t>(TerminalOpcode::SessionChanged))
                 {
+                    // A shell that has ended (`exit`, Ctrl+D): its tab closes, and
+                    // with the last one the window.
+                    TerminalSessionIdRequest ended{};
+                    std::memcpy(&ended, bcast.payload_, sizeof(ended));
+                    if (ended.session_id_ && sessionEnded(ended.session_id_)) return;
                     // Re-enumerate and sync g_sessions (add new, keep existing)
                     TerminalSessionIdRequest req{};
                     req.session_id_ = 0;
