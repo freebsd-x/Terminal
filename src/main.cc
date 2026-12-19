@@ -1371,6 +1371,15 @@ static std::string sessionName(uint32_t id) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+// Run the script `path` with sh in session `id`, typed into its shell as if by
+// hand: the shell stays when it ends, so what it said can still be read.
+static void runScript(uint32_t id, const std::string& path) {
+    std::string cmd = "sh '";
+    for (char c : path) cmd += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    cmd += "'\n";
+    sendInput(id, cmd.data(), cmd.size());
+}
+
 int main(int argc, char** argv) {
     Logger::init("terminal");
 
@@ -1380,6 +1389,20 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (std::string(argv[i]) == "--open") { script = argv[i + 1]; break; }
     LOG_INFO("Starting Terminal (multiplexer mode)…");
+
+    // Asked while it's open (the update notice, a script opened from Files): the
+    // script in a new tab, as --open does when it starts.
+    XApplication::setOnOpen([](const std::string& what) {
+        if (what.empty()) return;
+        createSession("", 80, 24, [what](uint32_t id, const std::string& name) {
+            if (!id) return;
+            g_sessions.push_back({id, name, true});
+            g_primary_id = id;
+            runScript(id, what);
+            if (g_rebuild_tabs)  g_rebuild_tabs();
+            if (g_rebuild_panes) g_rebuild_panes();
+        });
+    });
 
     // ── Tab bar container ─────────────────────────────────────────────────────
     auto tab_row = std::make_shared<FlexRow>(
@@ -1755,12 +1778,7 @@ int main(int argc, char** argv) {
                                 if (!id) return;
                                 g_sessions.push_back({id, name, true});
                                 g_primary_id = id;
-                                if (!script.empty()) {
-                                    std::string q = "'";
-                                    for (char c : script) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
-                                    std::string cmd = "sh " + q + "'\n";
-                                    sendInput(id, cmd.data(), cmd.size());
-                                }
+                                if (!script.empty()) runScript(id, script);
                                 if (g_rebuild_tabs)  g_rebuild_tabs();
                                 if (g_rebuild_panes) g_rebuild_panes();
                             });
