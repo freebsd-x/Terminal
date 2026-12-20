@@ -11,7 +11,8 @@
 //   • Tab bar: one tab per known session; click to focus primary pane
 //   • Horizontal split (⊟): primary left, secondary right
 //   • Vertical split (⊞): primary top, secondary bottom
-//   • Ctrl+Shift+C/V: clipboard copy/paste (preserved from original)
+//   • Ctrl+Shift+C/V: clipboard copy/paste (Ctrl+C and Ctrl+V stay the program's);
+//     the right button's menu: Copy, Paste, Select all, Find
 //   • Ctrl+Shift+F: find in the scrollback (Enter/Up older, Shift+Enter/Down newer)
 //   • Ctrl+Shift+N: new session
 //   • Ctrl+Shift+W: close / detach current pane session
@@ -23,6 +24,7 @@
 #include "xkit/render_node.h"
 #include "xkit/xbus_client.h"
 #include "xkit/clipboard.h"
+#include "xkit/menu.h"
 #include "shared/protocol.h"
 #include "shared/logger.h"
 #include "xrender/font_manager.h"
@@ -868,6 +870,10 @@ public:
                 pasteClipboard(term);
                 return true;
             }
+            if (down && button == 273) {   // right: Copy, Paste, Select all, Find (as Windows Terminal)
+                showMenu(term, mx, my);
+                return true;
+            }
             if (down && (button == 272 || button == 0)) {
                 const auto now = std::chrono::steady_clock::now();
                 const bool again = now - last_click_ < std::chrono::milliseconds(400) && row == last_row_ && col == last_col_;
@@ -1220,6 +1226,43 @@ private:
         if (!t.selection.on) return;
         t.selection.on = false;
         XApplication::requestFrame();
+    }
+    // The selection to the clipboard, then no longer shown selected.
+    static void copySelection(const std::shared_ptr<TerminalWidget>& term) {
+        if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, term->getOutput());
+        clearSelection(*term);
+    }
+    // All of it selected: the scrollback and the screen.
+    static void selectAll(TerminalWidget& t) {
+        t.withScreen([&](const fbx::term::Screen& s, int) {
+            auto& sel = t.selection;
+            sel.a_row = s.dropped();
+            sel.a_col = 0;
+            sel.b_row = s.dropped() + (s.altScreen() ? 0 : s.scrollback().size()) + static_cast<uint64_t>(std::max(0, s.rows() - 1));
+            sel.b_col = std::max(0, s.cols() - 1);
+            sel.on = true;
+            return 0;
+        });
+        XApplication::requestFrame();
+    }
+    // The right button's menu, where it was pressed.
+    static void showMenu(const std::shared_ptr<TerminalWidget>& term, float x, float y) {
+        std::weak_ptr<TerminalWidget> weak = term;
+        std::vector<MenuItem> items;
+        MenuItem copy{"Copy", [weak] { if (auto t = weak.lock()) copySelection(t); }};
+        copy.disabled = !term->selection.on;
+        items.push_back(std::move(copy));
+        items.push_back({"Paste", [weak] { if (auto t = weak.lock()) pasteClipboard(t); }});
+        items.push_back(MenuItem::sep());
+        items.push_back({"Select all", [weak] { if (auto t = weak.lock()) selectAll(*t); }});
+        items.push_back({"Find", [weak] {
+            auto t = weak.lock();
+            if (!t || t->search.on) return;
+            t->search = {};
+            t->search.on = true;
+            XApplication::requestFrame();
+        }});
+        Menu::showAt(x, y, std::move(items));
     }
     static void pasteClipboard(const std::shared_ptr<TerminalWidget>& term) {
         auto* bus = XApplication::getBus();
