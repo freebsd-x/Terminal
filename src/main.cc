@@ -204,14 +204,13 @@ public:
         XApplication::requestFrame();
     }
 
-    // What to copy: the selection, or the screen if nothing's selected.
+    // What to copy: the selection; nothing if nothing's selected (it was the whole
+    // screen, which a copy that missed its selection put on the clipboard instead).
     std::string getOutput() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (selection.on) {
-            const auto [first, last] = selection.ordered();
-            return screen_.textBetween(first.first, first.second, last.first, last.second);
-        }
-        return screen_.text();
+        if (!selection.on) return {};
+        const auto [first, last] = selection.ordered();
+        return screen_.textBetween(first.first, first.second, last.first, last.second);
     }
 
     void sendKey(char c) noexcept { sendInput(session_id_, &c, 1); }
@@ -1012,8 +1011,9 @@ public:
         }
         // Ctrl+Shift+C — copy
         if (ctrl && shift && key == 46) {
-            if (auto* bus = XApplication::getBus())
-                Clipboard::setString(*bus, term->getOutput());
+            const std::string text = term->getOutput();
+            if (!text.empty())
+                if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, text);
             return true;
         }
         // Ctrl+Shift+V — paste
@@ -1229,7 +1229,9 @@ private:
     }
     // The selection to the clipboard, then no longer shown selected.
     static void copySelection(const std::shared_ptr<TerminalWidget>& term) {
-        if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, term->getOutput());
+        const std::string text = term->getOutput();
+        if (!text.empty())
+            if (auto* bus = XApplication::getBus()) Clipboard::setString(*bus, text);
         clearSelection(*term);
     }
     // All of it selected: the scrollback and the screen.
