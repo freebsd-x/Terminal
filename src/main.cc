@@ -21,6 +21,7 @@
 #include "shared/ime_text.h"
 #include "xkit/widget.h"
 #include "xkit/application.h"
+#include "xkit/translator.h"
 #include "xkit/render_node.h"
 #include "xkit/xbus_client.h"
 #include "xkit/clipboard.h"
@@ -781,9 +782,9 @@ public:
         snap.preedit = term->search.on ? std::string() : term->preedit;
         if (term->search.on) {
             const auto& f = term->search;
-            snap.find_bar = "Find: " + f.query;
+            snap.find_bar = fbx::xkit::tr("Find:") + " " + f.query;
             if (!f.query.empty())
-                snap.find_bar += f.total ? "   " + std::to_string(f.index + 1) + "/" + std::to_string(f.total) : "   no matches";
+                snap.find_bar += f.total ? "   " + std::to_string(f.index + 1) + "/" + std::to_string(f.total) : "   " + fbx::xkit::tr("no matches");
         }
         grid_->setSnapshot(std::move(snap));
     }
@@ -1467,7 +1468,7 @@ int main(int argc, char** argv) {
 
     // ── Rename overlay (shared, shown in tab_row) ─────────────────────────────
     auto rename_input = std::make_shared<TextInputWidget>("");
-    rename_input->setPlaceholder("Session name…");
+    rename_input->setPlaceholder(fbx::xkit::tr("Session name…"));
     rename_input->setFixedSize(160.0f, 24.0f);
     rename_input->setVisibility(false);
     auto rename_session_id = std::make_shared<uint32_t>(0);
@@ -1550,7 +1551,7 @@ int main(int argc, char** argv) {
         });
         // "+ New session" button
         auto new_btn = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>("+ New", 11.0f),
+            std::make_shared<TextWidget>(fbx::xkit::tr("+ New"), 11.0f),
             []() {
                 createSession("", 80, 24, [](uint32_t id, const std::string& name) {
                     if (!id) return;
@@ -1753,7 +1754,7 @@ int main(int argc, char** argv) {
             } else {
                 // No session yet — placeholder
                 auto lbl = std::make_shared<TextWidget>(
-                    "No sessions.  Press Ctrl+Shift+N or click \"+ New\".", 13.0f);
+                    fbx::xkit::tr("No sessions.  Press Ctrl+Shift+N or click \"+ New\"."), 13.0f);
                 lbl->setColor(Color{0.35f, 0.35f, 0.35f, 1.0f});
                 lbl->setPadding(30.0f);
                 pane_container->addChild(lbl);
@@ -1779,7 +1780,7 @@ int main(int argc, char** argv) {
                              /*is_shell=*/false,
         [=](XBusClient& xbus) {
             g_xbus = &xbus;
-            XApplication::setTitle("Terminal");
+            XApplication::setTitle(fbx::xkit::tr("Terminal"));
             g_rebuild_tabs();   // (now it's known whether the window's buttons are in it)
 
             // ── List existing sessions from TerminalService ────────────────────
