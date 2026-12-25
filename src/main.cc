@@ -19,6 +19,7 @@
 //   • Session rename: double-click tab (TextInputWidget overlay)
 
 #include "shared/ime_text.h"
+#include <cstdio>
 #include "xkit/widget.h"
 #include "xkit/application.h"
 #include "xkit/translator.h"
@@ -26,6 +27,7 @@
 #include "xkit/xbus_client.h"
 #include "xkit/clipboard.h"
 #include "xkit/menu.h"
+#include "xkit/app_settings.h"
 #include "shared/protocol.h"
 #include "shared/logger.h"
 #include "xrender/font_manager.h"
@@ -68,6 +70,22 @@ static uint32_t               g_secondary_id  = 0;    // session in pane 1 (or 0
 
 // Rebuild hooks (set after widget creation in main)
 static std::function<void()>  g_rebuild_tabs;
+// The font of every pane: the standard monospace, or X Hangul Mono (the right button's menu;
+// kept in the app's settings as "font": "x-hangul-mono" or "standard"). A change is counted,
+// so each grid measures its cell again and lays its rows and columns out anew.
+static bool                   g_x_hangul_mono = false;
+static int                    g_font_changes  = 0;
+static const char* termFontFamily() noexcept {
+    return g_x_hangul_mono ? fbx::xrender::FontManager::kXHangulMono : "monospace";
+}
+static void setTermFont(bool x_hangul_mono, bool save) {
+    if (x_hangul_mono != g_x_hangul_mono) {
+        g_x_hangul_mono = x_hangul_mono;
+        ++g_font_changes;
+        XApplication::requestFrame();
+    }
+    if (save) AppSettings::save("font", x_hangul_mono ? "x-hangul-mono" : "standard");
+}
 static std::function<void()>  g_rebuild_panes;
 
 enum class SplitMode { Single, Horizontal, Vertical };
@@ -359,7 +377,11 @@ public:
         }
     }
     [[nodiscard]] float cellWidth() const noexcept {
-        if (cell_w_ <= 0) cell_w_ = std::max(1.0f, fbx::xrender::FontManager::measureText("MMMMMMMMMM", kFontSize, "monospace",
+        if (cell_font_ != g_font_changes) {   // (the font was changed: its cell, once)
+            cell_font_ = g_font_changes;
+            cell_w_ = 0;
+        }
+        if (cell_w_ <= 0) cell_w_ = std::max(1.0f, fbx::xrender::FontManager::measureText("MMMMMMMMMM", kFontSize, termFontFamily(),
                                                                                              fbx::xrender::FontWeight::Regular,
                                                                                              fbx::xrender::FontStyle::Normal) / 10.0f);
         return cell_w_;
@@ -593,7 +615,7 @@ private:
         td.string_length_ = static_cast<uint32_t>(text.size());
         td.font_weight_ = (attrs & fbx::term::kBold) ? 700 : 400;
         td.font_style_ = (attrs & fbx::term::kItalic) ? 1 : 0;
-        std::memcpy(td.font_family_, "monospace", 10);
+        std::snprintf(td.font_family_, sizeof(td.font_family_), "%s", termFontFamily());
         std::vector<uint8_t> payload(sizeof(td) + text.size());
         std::memcpy(payload.data(), &td, sizeof(td));
         std::memcpy(payload.data() + sizeof(td), text.data(), text.size());
@@ -614,6 +636,7 @@ private:
 
     Snapshot snap_;
     mutable float cell_w_ = 0;
+    mutable int cell_font_ = 0;   // g_font_changes when it was measured
     int fit_cols_ = 80, fit_rows_ = 24;
 };
 
@@ -1265,6 +1288,10 @@ private:
             t->search.on = true;
             XApplication::requestFrame();
         }});
+        if (fbx::xrender::FontManager::hasXHangulMono()) {
+            items.push_back(MenuItem::sep());
+            items.push_back({g_x_hangul_mono ? "Use the standard font" : "Use X Hangul Mono", [] { setTermFont(!g_x_hangul_mono, true); }});
+        }
         Menu::showAt(x, y, std::move(items));
     }
     static void pasteClipboard(const std::shared_ptr<TerminalWidget>& term) {
@@ -1435,6 +1462,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (std::string(argv[i]) == "--open") { script = argv[i + 1]; break; }
     LOG_INFO("Starting Terminal (multiplexer mode)…");
+
+    // X Hangul Mono's files, opened now: chosen later (the right button's menu, or the saved
+    // choice), the sandbox wouldn't let them be.
+    fbx::xrender::FontManager::init();
+    if (fbx::xrender::FontManager::hasXHangulMono())
+        for (auto weight : {fbx::xrender::FontWeight::Regular, fbx::xrender::FontWeight::Bold})
+            for (auto style : {fbx::xrender::FontStyle::Normal, fbx::xrender::FontStyle::Italic})
+                (void)fbx::xrender::FontManager::getFace(fbx::xrender::FontManager::kXHangulMono, weight, style);
 
     // Asked while it's open (the update notice, a script opened from Files): the
     // script in a new tab, as --open does when it starts.
@@ -1781,6 +1816,13 @@ int main(int argc, char** argv) {
         [=](XBusClient& xbus) {
             g_xbus = &xbus;
             XApplication::setTitle(fbx::xkit::tr("Terminal"));
+            // (Anything else, or nothing saved: the standard. Chosen but not installed now: the
+            // standard too, the choice kept for when it is again.)
+            AppSettings::load("font", [](const std::string& v) {
+                const bool mono = v == "x-hangul-mono", here = fbx::xrender::FontManager::hasXHangulMono();
+                if (mono && !here) LOG_INFO("X Hangul Mono was chosen, but its files aren't here: the standard font.");
+                setTermFont(mono && here, false);
+            });
             g_rebuild_tabs();   // (now it's known whether the window's buttons are in it)
 
             // ── List existing sessions from TerminalService ────────────────────
