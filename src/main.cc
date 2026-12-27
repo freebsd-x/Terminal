@@ -16,6 +16,7 @@
 //   • Ctrl+Shift+F: find in the scrollback (Enter/Up older, Shift+Enter/Down newer)
 //   • Ctrl+Shift+N: new session
 //   • Ctrl+Shift+W: close / detach current pane session
+//   • Ctrl+Shift+arrows, with two panes: move the divider between them
 //   • Session rename: double-click tab (TextInputWidget overlay)
 
 #include "shared/ime_text.h"
@@ -96,6 +97,11 @@ static SplitMode g_split = SplitMode::Single;
 // pane tree, which would detach the splitter mid-drag and drop its capture.
 static float g_split_ratio = 0.5f;
 static std::shared_ptr<fbx::xkit::Widget> g_pane0_w, g_pane1_w;
+static void moveDivider(float r) {
+    g_split_ratio = r;
+    if (g_pane0_w) g_pane0_w->setFlexGrow(r);
+    if (g_pane1_w) g_pane1_w->setFlexGrow(1.0f - r);
+}
 
 // ── XBus helpers ──────────────────────────────────────────────────────────────
 
@@ -1093,6 +1099,15 @@ public:
             return true;
         }
 
+        // Ctrl+Shift+arrows, along the split — move the divider. (Those across it, and all of
+        // them with one pane, are the program's.)
+        if (ctrl && shift && !(ev.modifiers_ & (4 | 8)) &&
+            ((g_split == SplitMode::Horizontal && (key == 105 || key == 106)) || (g_split == SplitMode::Vertical && (key == 103 || key == 108)))) {
+            moveDivider(std::clamp(g_split_ratio + (key == 105 || key == 103 ? -0.05f : 0.05f), 0.1f, 0.9f));
+            XApplication::requestFrame();
+            return true;
+        }
+
         // Anything else: as xterm sends it, and the view comes back down to the screen.
         const bool app_cursor = term->withScreenMut([](fbx::term::Screen& s, int& back) {
             back = 0;
@@ -1753,11 +1768,7 @@ int main(int argc, char** argv) {
 
             auto splitter = std::make_shared<SplitterWidget>(
                 SplitterWidget::Orientation::Vertical);
-            splitter->onDrag([](float r) {
-                g_split_ratio = r;
-                if (g_pane0_w) g_pane0_w->setFlexGrow(r);
-                if (g_pane1_w) g_pane1_w->setFlexGrow(1.0f - r);
-            });
+            splitter->onDrag(moveDivider);
             row->addChild(pane0);
             row->addChild(splitter);
             row->addChild(pane1);
@@ -1773,11 +1784,7 @@ int main(int argc, char** argv) {
 
             auto splitter = std::make_shared<SplitterWidget>(
                 SplitterWidget::Orientation::Horizontal);
-            splitter->onDrag([](float r) {
-                g_split_ratio = r;
-                if (g_pane0_w) g_pane0_w->setFlexGrow(r);
-                if (g_pane1_w) g_pane1_w->setFlexGrow(1.0f - r);
-            });
+            splitter->onDrag(moveDivider);
             pane_container->addChild(pane0);
             pane_container->addChild(splitter);
             pane_container->addChild(pane1);
