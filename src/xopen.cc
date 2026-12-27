@@ -1,7 +1,7 @@
-// fbx-open — open a web address from the command line in the desktop's Browser, as
+// xopen — open a web address from the command line in the desktop's Browser, as
 // a link clicked in an app would.
 //
-//   fbx-open https://example.com/
+//   xopen https://example.com/
 //
 // Terminal sessions have BROWSER set to this, so programs that open a browser
 // (Claude Code's sign-in, xdg-open, git's web views) open it on this desktop. It asks
@@ -24,12 +24,12 @@
 
 int main(int argc, char** argv) {
     if (argc != 2 || argv[1][0] == '\0' || argv[1][0] == '-') {
-        std::fprintf(stderr, "usage: fbx-open <web address>\n");
+        std::fprintf(stderr, "usage: xopen <web address>\n");
         return 2;
     }
     const std::string target = argv[1];
     if (!target.starts_with("https://") && !target.starts_with("http://")) {
-        std::fprintf(stderr, "fbx-open: only web addresses (http, https) for now\n");
+        std::fprintf(stderr, "xopen: only web addresses (http, https) for now\n");
         return 2;
     }
     // Claude's own sites check the browser (Cloudflare) in a way only Chromium passes:
@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     if (what.size() + prefix >= sizeof(req.file_path_)) {
         // Longer than the request holds (a sign-in address is): a page that goes on
         // to it, opened instead.
-        char path[] = "/tmp/fbx-open-XXXXXX.html";
+        char path[] = "/tmp/xopen-XXXXXX.html";
         const int fd = ::mkstemps(path, 5);
         if (fd < 0) return 1;
         std::string esc;
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0) {
-        std::fprintf(stderr, "fbx-open: the desktop isn't running here (%s); open it yourself:\n%s\n", path, argv[1]);
+        std::fprintf(stderr, "xopen: the desktop isn't running here (%s); open it yourself:\n%s\n", path, argv[1]);
         ::close(s);
         return 1;
     }
