@@ -1611,7 +1611,8 @@ int main(int argc, char** argv) {
                     if (g_rebuild_panes) g_rebuild_panes();
                 });
             });
-        new_btn->setFixedSize(56.0f, 24.0f);
+        // As wide as its words are, which are longer in Korean and with larger text.
+        new_btn->setFixedSize(std::max(56.0f, std::ceil(fbx::xrender::FontManager::measureText(fbx::xkit::tr("+ New"), 11.0f * fbx::xkit::textScale())) + 16.0f), 24.0f);
         new_btn->setBackgroundColor(Color{0.20f, 0.22f, 0.26f, 1.0f});
         tab_row->addChild(new_btn);
         tab_row->addChild(rename_input);   // (hidden, its room is the empty bar's)
