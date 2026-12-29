@@ -286,6 +286,7 @@ void Screen::feed(std::string_view bytes) {
 
 void Screen::byte(uint8_t b) {
     // Strings (OSC, DCS and the like) take everything up to their end.
+    if ((b == 0x18 || b == 0x1A) && (state_ == State::Osc || state_ == State::String)) { state_ = State::Ground; return; }   // CAN, SUB: given up
     if (state_ == State::Osc) {
         if (b == 0x07) { oscDispatch(); state_ = State::Ground; }
         else if (b == 0x1B) state_ = State::OscEscape;
@@ -306,21 +307,27 @@ void Screen::byte(uint8_t b) {
         return;
     }
     if (state_ == State::StringEscape) {
-        state_ = b == '\\' ? State::Ground : State::String;
+        // An ESC ends it, whatever comes next: one that was never finished (a program stopped,
+        // or a file that's no text) doesn't take everything that's printed after it.
+        state_ = State::Ground;
+        if (b == '\\') return;
+        byte(0x1B);
+        byte(b);
         return;
     }
     // Text: UTF-8 decoded in the ground state.
     if (state_ == State::Ground && b >= 0x80) {
         if (utf8_left_ > 0 && (b & 0xC0) == 0x80) {
             utf8_cp_ = (utf8_cp_ << 6) | (b & 0x3F);
-            if (--utf8_left_ == 0) codepoint(utf8_cp_);
+            // (Not what UTF-8 has no such bytes for: it would be copied as no text.)
+            if (--utf8_left_ == 0) codepoint(utf8_cp_ < utf8_least_ || utf8_cp_ > 0x10FFFF || (utf8_cp_ >= 0xD800 && utf8_cp_ <= 0xDFFF) ? 0xFFFD : utf8_cp_);
             return;
         }
         if (utf8_left_ > 0) codepoint(0xFFFD);   // cut short
         utf8_left_ = 0;
-        if ((b & 0xE0) == 0xC0) { utf8_cp_ = b & 0x1F; utf8_left_ = 1; }
-        else if ((b & 0xF0) == 0xE0) { utf8_cp_ = b & 0x0F; utf8_left_ = 2; }
-        else if ((b & 0xF8) == 0xF0) { utf8_cp_ = b & 0x07; utf8_left_ = 3; }
+        if ((b & 0xE0) == 0xC0) { utf8_cp_ = b & 0x1F; utf8_left_ = 1; utf8_least_ = 0x80; }
+        else if ((b & 0xF0) == 0xE0) { utf8_cp_ = b & 0x0F; utf8_left_ = 2; utf8_least_ = 0x800; }
+        else if ((b & 0xF8) == 0xF0) { utf8_cp_ = b & 0x07; utf8_left_ = 3; utf8_least_ = 0x10000; }
         else codepoint(0xFFFD);
         return;
     }
@@ -427,6 +434,7 @@ void Screen::print(char32_t c) {
         }
         return;
     }
+    if (w > cols_) return;
     last_printed_ = c;
     if (cur_.pending_wrap) {
         if (autowrap_) {
@@ -456,6 +464,7 @@ void Screen::print(char32_t c) {
             line.insert(line.begin() + cur_.col, blankCell());
             line.pop_back();
         }
+        mend(line);
     }
     // Overwriting half of a wide character leaves the other half blank.
     const auto unpair = [&](int col) {
@@ -549,6 +558,21 @@ void Screen::scrollDown(int top, int bottom, int n) {
         screen.insert(screen.begin() + top, blankLine());
     }
     touch();
+}
+
+// After cells moved along a line: half of a wide character that was cut in two is blank.
+void Screen::mend(Line& line) {
+    for (size_t i = 0; i < line.size(); ++i) {
+        const bool last = i + 1 == line.size();
+        if (!last) line[i].wrapped = false;
+        const bool alone = line[i].width == 2 ? last || line[i + 1].width != 0
+                                              : line[i].width == 0 && !(i > 0 && line[i - 1].width == 2) && !(last && line[i].wrapped);
+        if (!alone) continue;
+        Cell blank;
+        blank.style.bg = line[i].style.bg;
+        blank.wrapped = line[i].wrapped;
+        line[i] = blank;
+    }
 }
 
 void Screen::eraseCells(int row, int from, int to) {
@@ -658,6 +682,7 @@ void Screen::csiDispatch(uint8_t final) {
             const int k = std::min(n, cols_ - cur_.col);
             line.insert(line.begin() + cur_.col, static_cast<size_t>(k), blankCell());
             line.resize(static_cast<size_t>(cols_));
+            mend(line);
             touch();
             break;
         }
@@ -714,6 +739,7 @@ void Screen::csiDispatch(uint8_t final) {
             const int k = std::min(n, cols_ - cur_.col);
             line.erase(line.begin() + cur_.col, line.begin() + cur_.col + k);
             line.resize(static_cast<size_t>(cols_), blankCell());
+            mend(line);
             touch();
             break;
         }
@@ -746,7 +772,7 @@ void Screen::csiDispatch(uint8_t final) {
                 setMode(i < params_.size() ? params_[i] : 0, priv, final == 'h');
             break;
         case 'm':
-            if (!gt) sgr();   // (CSI > ... m sets key modifier options)
+            if (intermediates_.empty()) sgr();   // (CSI > ... m sets key modifier options, CSI ? ... m asks for them)
             break;
         case 'n':
             if (param(0, 0) == 5) replies_ += "\x1b[0n";
@@ -769,7 +795,7 @@ void Screen::csiDispatch(uint8_t final) {
                 }
             }
             break;
-        case 's': if (!priv) saveCursor(); break;
+        case 's': if (intermediates_.empty()) saveCursor(); break;
         case 'u':
             if (priv) replies_ += "\x1b[?0u";   // the kitty keyboard query: no flags, legacy keys
             else if (intermediates_.empty()) restoreCursor();

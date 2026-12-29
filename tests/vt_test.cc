@@ -295,6 +295,43 @@ TEST(Vt, TheMainScreenIsWholeAfterAWidthChangeBehindTheOther) {
     EXPECT_EQ(s.text(), "c\nd\ne\n");
 }
 
+TEST(Vt, AnUnfinishedStringDoesntTakeWhatComesAfter) {
+    Screen s(20, 2);
+    s.feed("\x1bPnever finished\x1b[1mok");              // a program stopped in the middle of one
+    EXPECT_EQ(s.text(), "ok\n");
+    EXPECT_TRUE(s.line(0)[0].style.attrs & fbx::term::kBold);
+    s.feed("\r\x1b[2K\x1b_x\x1b\\a\x1b^y\x18" "b\x1b]0;z\x1a" "c");
+    EXPECT_EQ(s.text(), "abc\n");
+    EXPECT_EQ(s.title(), "");
+}
+
+TEST(Vt, AskingForKeyOptionsIsNoUnderline) {
+    Screen s(10, 2);
+    s.feed("\x1b[?4m\x1b[>4;2ma");                       // vim's
+    EXPECT_EQ(s.line(0)[0].style.attrs, 0);
+}
+
+TEST(Vt, HalvesOfWideCharactersGoWhenALineMoves) {
+    Screen s(6, 2);
+    s.feed("가나다\r\x1b[@");                             // 다 is cut at the edge
+    EXPECT_EQ(s.text(), " 가나\n");
+    EXPECT_EQ(s.line(0)[5].width, 1);
+    s.feed("\r\x1b[2K가나다\r\x1b[P");                    // 가's first half goes
+    EXPECT_EQ(s.text(), " 나다\n");
+    s.feed("\r\x1b[2K가나다\r\x1b[4ha\x1b[4l");
+    EXPECT_EQ(s.text(), "a가나\n");
+    EXPECT_EQ(s.line(0)[5].width, 1);
+    Screen one(1, 2);
+    one.feed("가a");
+    EXPECT_EQ(one.text(), "a\n");
+}
+
+TEST(Vt, WhatIsNoUtf8IsNoText) {
+    Screen s(20, 1);
+    s.feed("\xf7\xbf\xbf\xbf|\xed\xa0\x80|\xe0\x81\x81|\xc1\x81|한😀");
+    EXPECT_EQ(s.text(), "\uFFFD|\uFFFD|\uFFFD|\uFFFD|한😀\n");
+}
+
 TEST(Vt, SurvivesGarbage) {
     Screen s(13, 7);
     uint32_t x = 12345;

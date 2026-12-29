@@ -492,6 +492,7 @@ static std::string keyBytes(int key, int32_t ch, uint32_t mods, bool app_cursor)
         // Ctrl with a letter or one of @[\]^_ (and space): the C0 control.
         char32_t c = static_cast<char32_t>(ch);
         if (c >= 'a' && c <= 'z') c -= 32;
+        if (c == '/') c = '_';           // (as xterm: undo, in many programs)
         if ((c >= '@' && c <= '_') || c == ' ' || c == '?') {
             const char b = c == ' ' ? 0 : c == '?' ? 0x7f : static_cast<char>(c & 0x1f);
             if (alt) out += '\x1b';

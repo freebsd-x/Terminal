@@ -159,6 +159,7 @@ private:
     void scrollUp(int top, int bottom, int n);
     void scrollDown(int top, int bottom, int n);
     void eraseCells(int row, int from, int to);   // [from, to)
+    static void mend(Line& line);
     void reflowMain(int cols);
     void moveTo(int row, int col);
     void setMode(int mode, bool priv, bool on);
@@ -189,6 +190,7 @@ private:
     std::string intermediates_;          // private markers (? > = <) and intermediates
     std::string osc_;
     char32_t utf8_cp_ = 0;
+    char32_t utf8_least_ = 0;     // (of as many bytes)
     int utf8_left_ = 0;
     char32_t last_printed_ = 0;
 
