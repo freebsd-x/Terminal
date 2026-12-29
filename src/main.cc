@@ -6,7 +6,8 @@
 //
 // Features:
 //   • Each visible pane is attached to a TerminalService session (PTY in compositor)
-//   • Sessions survive Terminal.xapp closing: DetachSession keeps PTY alive
+//   • Sessions survive the window closing (DetachSession keeps the PTY alive); a tab
+//     that is closed ends its session
 //   • On restart: ListSessions → reattach to existing sessions
 //   • Tab bar: one tab per known session; click to focus primary pane
 //   • Horizontal split (⊟): primary left, secondary right
@@ -15,7 +16,8 @@
 //     the right button's menu: Copy, Paste, Select all, Find
 //   • Ctrl+Shift+F: find in the scrollback (Enter/Up older, Shift+Enter/Down newer)
 //   • Ctrl+Shift+N: new session
-//   • Ctrl+Shift+W: close / detach current pane session
+//   • Ctrl+Shift+W: close the current tab (its session ends, as with its ×)
+//   • Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+Page Down / Up: the next tab / the one before
 //   • Ctrl+Shift+arrows, with two panes: move the divider between them
 //   • Session rename: double-click tab (TextInputWidget overlay)
 
@@ -145,7 +147,7 @@ static void detachSession(uint32_t id) {
                  nullptr);
 }
 
-[[maybe_unused]] static void destroySession(uint32_t id) {
+static void destroySession(uint32_t id) {
     if (!g_xbus || !id) return;
     TerminalSessionIdRequest req{};
     req.session_id_ = id;
@@ -164,6 +166,17 @@ static void renameSession(uint32_t id, const std::string& name) {
                  static_cast<uint32_t>(TerminalOpcode::RenameSession),
                  {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
                  nullptr);
+}
+
+static void showSession(uint32_t id);
+static bool sessionEnded(uint32_t sid);
+
+// A tab closed by the person: its session ends (the shell and what runs in it), and it is
+// gone as when the shell ends itself. Only detached, it came back as one more tab at every
+// start of the Terminal.
+static void closeTab(uint32_t sid) {
+    destroySession(sid);
+    (void)sessionEnded(sid);
 }
 
 // A key in a pane that's the Terminal's own: its tabs, its panes and the line between them.
@@ -187,24 +200,21 @@ static bool paneKey(TerminalWidget& term, const InputMessage& ev) {
         if (g_begin_rename) g_begin_rename();
         return true;
     }
-    // Ctrl+Shift+W — detach/close current pane
+    // Ctrl+Shift+W: this pane's tab closed, as by its ×.
     if (ctrl && shift && key == 17) {
-        uint32_t sid = term.sessionId();
-        if (sid) {
-            detachSession(sid);
-            // If it was primary, switch to next available
-            if (sid == g_primary_id) {
-                g_primary_id = 0;
-                for (auto& s : g_sessions) {
-                    if (s.id != sid) { g_primary_id = s.id; break; }
-                }
-            }
-            if (sid == g_secondary_id) {
-                g_secondary_id = 0;
-                g_split = SplitMode::Single;
-            }
-            if (g_rebuild_tabs)  g_rebuild_tabs();
-            if (g_rebuild_panes) g_rebuild_panes();
+        // (After this key: the pane that hears it goes with the tab.)
+        if (const uint32_t sid = term.sessionId()) XApplication::post([sid] { closeTab(sid); });
+        return true;
+    }
+    // Ctrl+Tab and Ctrl+Page Down: the next tab; with Shift, and Ctrl+Page Up: the one before.
+    // Round from the last to the first.
+    if (ctrl && !(ev.modifiers_ & (4 | 8)) && (key == 15 || ((key == 104 || key == 109) && !shift))) {
+        const auto now = std::find_if(g_sessions.begin(), g_sessions.end(),
+                                      [](const SessionInfo& s) { return s.id == g_primary_id; });
+        if (now != g_sessions.end() && g_sessions.size() > 1) {
+            const size_t n = g_sessions.size(), at = static_cast<size_t>(now - g_sessions.begin());
+            const bool back = key == 104 || (key == 15 && shift);
+            showSession(g_sessions[(at + (back ? n - 1 : 1)) % n].id);
         }
         return true;
     }
@@ -409,27 +419,10 @@ int main(int argc, char** argv) {
 
             uint32_t sid = sess.id;
 
-            // Close (×) button — detaches the session
+            // Close (×) button: the session ends with its tab.
             auto close_btn = std::make_shared<ButtonWidget>(
                 std::make_shared<TextWidget>("×", 10.0f),
-                [=]() {
-                    detachSession(sid);
-                    g_sessions.erase(
-                        std::remove_if(g_sessions.begin(), g_sessions.end(),
-                            [sid](const SessionInfo& s){ return s.id == sid; }),
-                        g_sessions.end());
-                    g_pane_widgets.erase(sid);
-                    if (g_primary_id == sid) {
-                        g_primary_id = g_sessions.empty() ? 0 : g_sessions[0].id;
-                        if (g_primary_id) attachSession(g_primary_id);
-                    }
-                    // (also when the split's other side has just become the main one)
-                    if (g_secondary_id == sid || (g_secondary_id && g_secondary_id == g_primary_id)) {
-                        g_secondary_id = 0;
-                        g_split = SplitMode::Single;
-                    }
-                    if (g_rebuild_tabs)  g_rebuild_tabs();
-                    if (g_rebuild_panes) g_rebuild_panes();
+                [sid]() { closeTab(sid);
                 });
             close_btn->setFixedSize(24.0f, 24.0f);
             close_btn->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.0f});
