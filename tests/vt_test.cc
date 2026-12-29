@@ -245,6 +245,56 @@ TEST(Vt, FindsWideCharactersAndScrollback) {
     EXPECT_EQ(s.textBetween(m[0].first, m[0].first_col, m[0].last, m[0].last_col), "한글");
 }
 
+TEST(Vt, KoreanWrittenInItsPartsIsWholeLetters) {
+    Screen s(4, 2);
+    s.feed("\u1112\u1161\u11ab\u1100\u1173\u11af");   // 한글, as a Mac names a file
+    EXPECT_EQ(s.lineText(0), "한글");
+    EXPECT_EQ(s.cursorRow(), 0);
+    s.feed("\r\ne\u0301\u1161x\u11ab");                 // (what has nothing to join: as before)
+    EXPECT_EQ(s.lineText(1), "ex");
+    s.feed("\x1b[2;1H\u1161한\u11ab");
+    EXPECT_EQ(s.lineText(1), "한");
+}
+
+TEST(Vt, PartsAfterAColonBelongToTheOneBefore) {
+    using namespace fbx::term;
+    Screen s(12, 1);
+    s.feed("\x1b[4:3mA\x1b[1;4:0mB\x1b[0;38:2::10:20:30mC\x1b[38:2:1:2:3;1mD\x1b[0;58:2::9:9:9;48:5:7mE\x1b[0;58:5:3;3mF");
+    const auto& l = s.line(0);
+    EXPECT_EQ(l[0].style.attrs, kUnderline);
+    EXPECT_EQ(l[1].style.attrs, kBold);
+    EXPECT_EQ(l[2].style.fg, Color::rgb(10, 20, 30));
+    EXPECT_EQ(l[3].style.fg, Color::rgb(1, 2, 3));
+    EXPECT_EQ(l[3].style.attrs, kBold);
+    EXPECT_EQ(l[4].style.bg, Color::indexed(7));
+    EXPECT_EQ(l[4].style.attrs, 0);
+    EXPECT_EQ(l[5].style.attrs, kItalic);
+    s.feed("\x1b[4:mG\x1b[38:9:1mH\x1b[38:2m\x1b[:::m\x1b[4:");
+}
+
+TEST(Vt, AScrollRegionLongerThanTheScreenEndsWithIt) {
+    Screen s(4, 4);
+    s.feed("a\r\nb\r\nc\r\nd\x1b[2;999r\x1b[4;1H\n");
+    EXPECT_EQ(s.text(), "a\nc\nd\n");
+}
+
+TEST(Vt, LinesKeepTheirPlaceWhenTheScrollbackIsCleared) {
+    Screen s(4, 2);
+    s.feed("a\r\nb\r\nc\r\nd");
+    EXPECT_EQ(s.textBetween(3, 0, 3, 3), "d");
+    s.feed("\x1b[3J");
+    EXPECT_EQ(s.textBetween(3, 0, 3, 3), "d");
+    EXPECT_EQ(s.absoluteLine(1), nullptr);
+}
+
+TEST(Vt, TheMainScreenIsWholeAfterAWidthChangeBehindTheOther) {
+    Screen s(6, 3);
+    s.feed("a\r\nb\r\nc\r\nd\r\ne\x1b[?1047hxx");
+    s.resize(4, 3);
+    s.feed("\x1b[?1047l");
+    EXPECT_EQ(s.text(), "c\nd\ne\n");
+}
+
 TEST(Vt, SurvivesGarbage) {
     Screen s(13, 7);
     uint32_t x = 12345;

@@ -183,7 +183,9 @@ private:
 
     State state_ = State::Ground;
     std::vector<int> params_;
-    bool param_started_ = false;
+    std::vector<bool> sub_;              // each of them: came after ':', part of the one before
+    bool param_started_ = false, next_sub_ = false;
+    void newParam(int v) { params_.push_back(v); sub_.push_back(next_sub_); }
     std::string intermediates_;          // private markers (? > = <) and intermediates
     std::string osc_;
     char32_t utf8_cp_ = 0;

@@ -78,6 +78,13 @@ void appendUtf8(std::string& out, char32_t c) {
     }
 }
 
+// A Korean letter and the part that comes after it, as one: ᄒ + ᅡ = 하, 하 + ᆫ = 한. 0: they aren't.
+char32_t syllable(char32_t before, char32_t part) {
+    if (before >= 0x1100 && before <= 0x1112 && part >= 0x1161 && part <= 0x1175) return 0xAC00 + ((before - 0x1100) * 21 + (part - 0x1161)) * 28;
+    if (before >= 0xAC00 && before <= 0xD7A3 && (before - 0xAC00) % 28 == 0 && part > 0x11A7 && part <= 0x11C2) return before + (part - 0x11A7);
+    return 0;
+}
+
 }  // namespace
 
 int charWidth(char32_t c) {
@@ -341,6 +348,8 @@ void Screen::byte(uint8_t b) {
             if (b == '[') {
                 state_ = State::Csi;
                 params_.clear();
+                sub_.clear();
+                next_sub_ = false;
                 param_started_ = false;
                 intermediates_.clear();
             } else if (b == ']') {
@@ -366,19 +375,19 @@ void Screen::byte(uint8_t b) {
             return;
         case State::Csi:
             if (b >= '0' && b <= '9') {
-                if (!param_started_) { params_.push_back(0); param_started_ = true; }
+                if (!param_started_) { newParam(0); param_started_ = true; }
                 int& p = params_.back();
                 p = std::min(p * 10 + (b - '0'), 65535);
             } else if (b == ';' || b == ':') {
-                if (!param_started_) params_.push_back(-1);   // empty: the default
+                if (!param_started_) newParam(-1);   // empty: the default
                 param_started_ = false;
-                if (b == ':') intermediates_ += ':';
+                next_sub_ = b == ':';                         // (part of the one before it)
             } else if (b >= 0x3C && b <= 0x3F) {
                 intermediates_ += static_cast<char>(b);       // ? > = <
             } else if (b >= 0x20 && b <= 0x2F) {
                 intermediates_ += static_cast<char>(b);
             } else if (b >= 0x40 && b <= 0x7E) {
-                if (!param_started_ && !params_.empty()) params_.push_back(-1);
+                if (!param_started_ && !params_.empty()) newParam(-1);
                 state_ = State::Ground;
                 csiDispatch(b);
             } else {
@@ -404,7 +413,18 @@ void Screen::print(char32_t c) {
     const int w = charWidth(c);
     std::vector<Line>& screen = lines();
     if (w == 0) {
-        // A combining mark joins what came before; nothing to show on its own here.
+        // A combining mark joins what came before; nothing to show on its own here. But
+        // a Korean syllable written in its parts (a file's name from a Mac) is one letter.
+        const int at = cur_.pending_wrap ? cur_.col : cur_.col - 1;
+        if (at < 0) return;
+        Line& line = screen[static_cast<size_t>(cur_.row)];
+        Cell* cell = &line[static_cast<size_t>(at)];
+        if (cell->width == 0 && at > 0) --cell;
+        if (cell->width != 2) return;
+        if (const char32_t whole = syllable(cell->ch, c)) {
+            cell->ch = last_printed_ = whole;
+            touch();
+        }
         return;
     }
     last_printed_ = c;
@@ -456,6 +476,8 @@ void Screen::print(char32_t c) {
         Cell& rest = line[static_cast<size_t>(cur_.col + 1)];
         rest.ch = 0;
         rest.width = 0;
+        rest.wrapped = false;
+        rest.link = cur_link_;
         rest.style = cur_.style;
     }
     if (cur_.col + w >= cols_) {
@@ -561,7 +583,7 @@ void Screen::switchAlt(bool on, bool save_cursor, bool clear) {
         return;
     }
     if (on) {
-        if (save_cursor) saved_main_ = cur_;
+        saved_main_ = cur_;                 // (where the main screen is laid out anew from, too)
         alt_active_ = true;
         if (clear) for (Line& line : alt_) line = blankLine();
     } else {
@@ -659,6 +681,7 @@ void Screen::csiDispatch(uint8_t final) {
             } else if (mode == 2) {
                 for (int r = 0; r < rows_; ++r) eraseCells(r, 0, cols_);
             } else if (mode == 3) {
+                dropped_ += scrollback_.size();   // (a line's place in everything shown stays)
                 scrollback_.clear();
                 touch();
             }
@@ -738,8 +761,8 @@ void Screen::csiDispatch(uint8_t final) {
             break;   // (CSI SP q, the cursor shape, is the view's to ignore)
         case 'r':   // DECSTBM
             if (!priv) {
-                const int t = param(0, 1) - 1, b = param(1, rows_) - 1;
-                if (t < b && b < rows_) {
+                const int t = param(0, 1) - 1, b = std::min(param(1, rows_), rows_) - 1;   // ("1;999": to the end)
+                if (t < b) {
                     top_ = t;
                     bottom_ = b;
                     moveTo(0, 0);
@@ -764,25 +787,40 @@ void Screen::sgr() {
     Style& s = cur_.style;
     for (size_t i = 0; i < params_.size(); ++i) {
         const int p = std::max(0, params_[i]);
+        // What follows it after ':' is its own: "4:3" is a curly underline, not one and italic.
+        size_t own = 0;
+        while (i + own + 1 < params_.size() && sub_[i + own + 1]) ++own;
         // 38/48/58 take a colour: ;5;n or ;2;r;g;b (also with ':' and a colour space).
         if (p == 38 || p == 48 || p == 58) {
             Color c;
+            const size_t first = i;
             const int kind = i + 1 < params_.size() ? params_[i + 1] : -1;
             if (kind == 5 && i + 2 < params_.size()) {
                 c = Color::indexed(static_cast<uint8_t>(std::clamp(params_[i + 2], 0, 255)));
                 i += 2;
             } else if (kind == 2 && i + 4 < params_.size()) {
-                // With ':' there may be an empty colour-space id before r;g;b.
+                // With ':' there's a colour-space id before r:g:b, mostly an empty one.
                 size_t at = i + 2;
-                if (i + 5 < params_.size() && intermediates_.find(':') != std::string::npos) ++at;
+                if (own >= 5) ++at;
                 c = Color::rgb(static_cast<uint8_t>(std::clamp(params_[at], 0, 255)), static_cast<uint8_t>(std::clamp(params_[at + 1], 0, 255)),
                                static_cast<uint8_t>(std::clamp(params_[at + 2], 0, 255)));
                 i = at + 2;
+            } else if (own) {                                  // (a kind that isn't known)
+                i += own;
+                continue;
             } else {
                 break;
             }
+            if (own) i = first + own;
             if (p == 38) s.fg = c;
             else if (p == 48) s.bg = c;
+            continue;
+        }
+        if (own) {
+            const bool none = p == 4 && params_[i + 1] == 0;   // "4:0": no underline
+            i += own;
+            if (none) s.attrs &= static_cast<uint16_t>(~kUnderline);
+            else if (p == 4) s.attrs |= kUnderline;
             continue;
         }
         switch (p) {
