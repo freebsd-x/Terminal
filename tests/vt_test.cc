@@ -217,7 +217,14 @@ TEST(Vt, ReflowLeavesNoSpaceWhereAWideCharacterWrapped) {
 }
 
 // A random stream mustn't crash it or leave the cursor off the screen.
-// Find: across a wrap, case ignored for ASCII, a wide character's two cells.
+TEST(Find, CapitalsOutsideEnglishToo) {
+    Screen s(5, 40);
+    s.feed("CAF\u00C9 \u041E\u0422\u0427\u0401\u0422");
+    EXPECT_EQ(1u, s.findAll("caf\u00E9").size());
+    EXPECT_EQ(1u, s.findAll("\u043E\u0442\u0447\u0451\u0442").size());
+}
+
+// Find: across a wrap, case ignored, a wide character's two cells.
 TEST(Vt, FindsAcrossWrapsIgnoringCase) {
     Screen s(5, 3);
     s.feed("abcHEllo\r\nhello");      // "abcHE" wraps into "llo"

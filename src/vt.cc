@@ -1,6 +1,7 @@
 // vt.cc — see vt.h.
 
 #include "vt.h"
+#include "shared/letter_case.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -951,7 +952,7 @@ const Line* Screen::absoluteLine(uint64_t n) const {
 }
 
 std::vector<Screen::Match> Screen::findAll(std::string_view query) const {
-    const auto fold = [](char32_t c) { return c >= U'A' && c <= U'Z' ? c + 32 : c; };
+    const auto fold = [](char32_t c) { return fbx::shared::lowerCase(c); };
     std::u32string q;
     for (size_t i = 0; i < query.size();) {
         const auto b = static_cast<unsigned char>(query[i]);
