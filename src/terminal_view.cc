@@ -294,6 +294,14 @@ public:
         return {std::clamp(row, 0, std::max(0, fit_rows_ - 1)), std::clamp(col, 0, std::max(0, fit_cols_ - 1))};
     }
 
+    // How many rows above the first one shown (less than 0) or below the last the pointer is.
+    [[nodiscard]] int rowsOutside() const noexcept {
+        float x = 0, y = 0;
+        XApplication::cursorPosition(x, y);
+        const int row = static_cast<int>(std::floor((y - getAbsoluteOffset().y_ - kPad) / kLineH));
+        return row < 0 ? row : row >= fit_rows_ ? row - fit_rows_ + 1 : 0;
+    }
+
 private:
     bool cursorAt(int r, int c) const { return snap_.cursor_visible && r == snap_.cursor_row && c == snap_.cursor_col; }
     // A cell's colours, inverse and the cursor (a block) taken in.
@@ -736,33 +744,9 @@ public:
                 return true;
             }
             if (selecting_ && (ev.type_ == InputEventType::MouseMove || up)) {
-                term->withScreen([&](const fbx::term::Screen& s, int back) {
-                    auto& sel = term->selection;
-                    const uint64_t abs = absoluteRow(s, back, row);
-                    if (clicks_ == 1) {
-                        if (abs != sel.a_row || col != sel.a_col) sel.on = true;
-                        sel.b_row = abs;
-                        sel.b_col = col;
-                    } else {
-                        // Words or lines: it grows by whole ones, from the one clicked,
-                        // whichever way the pointer goes.
-                        const auto [from, to] = unitAt(s, abs, col);
-                        const bool lines = clicks_ >= 3;
-                        if (std::make_pair(abs, col) >= std::make_pair(anchor_row_, anchor_from_)) {
-                            sel.a_row = anchor_row_;
-                            sel.a_col = anchor_from_;
-                            sel.b_row = lines ? std::max(lineEnd(s, abs), anchor_end_row_) : abs;
-                            sel.b_col = lines ? s.cols() - 1 : std::max(to, abs == anchor_row_ ? anchor_to_ : to);
-                        } else {
-                            sel.a_row = anchor_end_row_;
-                            sel.a_col = anchor_to_;
-                            sel.b_row = lines ? lineStart(s, abs) : abs;
-                            sel.b_col = from;
-                        }
-                    }
-                    return 0;
-                });
+                selectTo(*term, row, col);
                 if (up) selecting_ = false;
+                else scrollPastEdge();
                 XApplication::requestFrame();
                 return true;
             }
@@ -1090,6 +1074,63 @@ private:
         }
         t.sendText(out);
     }
+    // The selection being dragged reaches to this cell, of those shown.
+    void selectTo(TerminalWidget& term, int row, int col) {
+        term.withScreen([&](const fbx::term::Screen& s, int back) {
+            auto& sel = term.selection;
+            const uint64_t abs = absoluteRow(s, back, row);
+            if (clicks_ == 1) {
+                if (abs != sel.a_row || col != sel.a_col) sel.on = true;
+                sel.b_row = abs;
+                sel.b_col = col;
+            } else {
+                // Words or lines: it grows by whole ones, from the one clicked,
+                // whichever way the pointer goes.
+                const auto [from, to] = unitAt(s, abs, col);
+                const bool lines = clicks_ >= 3;
+                if (std::make_pair(abs, col) >= std::make_pair(anchor_row_, anchor_from_)) {
+                    sel.a_row = anchor_row_;
+                    sel.a_col = anchor_from_;
+                    sel.b_row = lines ? std::max(lineEnd(s, abs), anchor_end_row_) : abs;
+                    sel.b_col = lines ? s.cols() - 1 : std::max(to, abs == anchor_row_ ? anchor_to_ : to);
+                } else {
+                    sel.a_row = anchor_end_row_;
+                    sel.a_col = anchor_to_;
+                    sel.b_row = lines ? lineStart(s, abs) : abs;
+                    sel.b_col = from;
+                }
+            }
+            return 0;
+        });
+    }
+    // The pointer above the first row or below the last one with a selection being dragged: the
+    // text goes by under it, the faster the farther out.
+    void scrollPastEdge() {
+        if (scrolling_ || !grid_->rowsOutside()) return;
+        scrolling_ = true;
+        XApplication::addScroller([weak = std::weak_ptr<Element>(shared_from_this())] {
+            const auto me = std::static_pointer_cast<TerminalElement>(weak.lock());
+            if (!me) return false;
+            float x = 0, y = 0;
+            XApplication::cursorPosition(x, y);
+            const int out = me->selecting_ && XApplication::getPointerCapture() == me ? me->grid_->rowsOutside() : 0;
+            if (!out) return me->scrolling_ = false;
+            const std::chrono::milliseconds each(std::max(15, 80 / std::abs(out)));
+            const auto now = std::chrono::steady_clock::now();
+            XApplication::wakeIn(static_cast<double>(each.count()));
+            if (now - me->scrolled_at_ < each) return true;
+            me->scrolled_at_ = now;
+            const auto term = std::static_pointer_cast<TerminalWidget>(me->widget_);
+            term->withScreenMut([&](fbx::term::Screen& s, int& back) {
+                if (!s.altScreen()) back = std::clamp(back + (out < 0 ? 1 : -1), 0, static_cast<int>(s.scrollback().size()));
+                return 0;
+            });
+            const auto [row, col] = me->grid_->cellAt(x, y);
+            me->selectTo(*term, row, col);
+            XApplication::requestFrame();
+            return true;
+        });
+    }
     // The system input method, for typing Hangul (and the rest): on while the terminal
     // has the keyboard; 한/영 or Shift+Space switches it, as in any text field.
     void activateIme() noexcept {
@@ -1108,6 +1149,8 @@ private:
     std::shared_ptr<RenderTermGrid> grid_;
     fbx::shared::ImeText ime_text_;
     bool selecting_ = false, reporting_drag_ = false;
+    bool scrolling_ = false;                         // (scrollPastEdge)
+    std::chrono::steady_clock::time_point scrolled_at_{};
     int clicks_ = 0, last_row_ = -1, last_col_ = -1;
     uint64_t anchor_row_ = 0, anchor_end_row_ = 0;   // the word or line a double/triple click took
     int anchor_from_ = 0, anchor_to_ = 0;
