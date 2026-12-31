@@ -1132,7 +1132,7 @@ private:
         });
     }
     // The system input method, for typing Hangul (and the rest): on while the terminal
-    // has the keyboard; 한/영 or Shift+Space switches it, as in any text field.
+    // has the keyboard; 한/영 or Ctrl+Space switches it, as in any text field.
     void activateIme() noexcept {
         if (auto* bus = XApplication::getBus()) {
             IMEActivateRequest req{};
