@@ -260,7 +260,10 @@ void Screen::resize(int cols, int rows) {
                 screen->push_back(Line(static_cast<size_t>(cols_), Cell{}));
             }
         }
-        for (Line& line : *screen) line.resize(static_cast<size_t>(cols), Cell{});
+        for (Line& line : *screen) {
+            line.resize(static_cast<size_t>(cols), Cell{});
+            if (!is_main) mend(line);                 // (a wide character at the new edge; the main one's were wrapped)
+        }
     }
     for (Line& line : scrollback_) line.resize(static_cast<size_t>(cols), Cell{});
     while (scrollback_.size() > kMaxScrollback) {
@@ -580,9 +583,11 @@ void Screen::eraseCells(int row, int from, int to) {
     Line& line = lines()[static_cast<size_t>(row)];
     from = std::clamp(from, 0, cols_);
     to = std::clamp(to, 0, cols_);
-    // A wide character cut in two goes whole.
-    if (from > 0 && from < cols_ && line[static_cast<size_t>(from)].width == 0) --from;
-    if (to < cols_ && to > 0 && line[static_cast<size_t>(to)].width == 0) ++to;
+    // A wide character cut in two goes whole. (Where one didn't fit at a line's end there's
+    // a cell of no width as well: that's no half, and the one before it stays.)
+    const auto second = [&line](int c) { return line[static_cast<size_t>(c)].width == 0 && line[static_cast<size_t>(c - 1)].width == 2; };
+    if (from > 0 && from < cols_ && second(from)) --from;
+    if (to < cols_ && to > 0 && second(to)) ++to;
     for (int c = from; c < to; ++c) line[static_cast<size_t>(c)] = blankCell();
     touch();
 }
@@ -663,7 +668,12 @@ void Screen::escDispatch(uint8_t final) {
         case 'H': tabs_[static_cast<size_t>(cur_.col)] = true; break;
         case 'M': reverseIndex(); break;
         case 'c': {   // full reset
+            // (What was shown is gone, but the numbers of its lines aren't used again: a
+            // selection would be of other text.)
+            const uint64_t gone = dropped_ + scrollback_.size() + main_.size(), version = version_;
             *this = Screen(cols_, rows_);
+            dropped_ = gone;
+            version_ = version;
             touch();
             break;
         }
@@ -695,7 +705,7 @@ void Screen::csiDispatch(uint8_t final) {
         case 'F': cur_.row = std::max(0, cur_.row - n); cur_.col = 0; cur_.pending_wrap = false; touch(); break;
         case 'G': case '`': cur_.col = std::clamp(n - 1, 0, cols_ - 1); cur_.pending_wrap = false; touch(); break;
         case 'H': case 'f': moveTo(param(0, 1) - 1, param(1, 1) - 1); break;
-        case 'I': for (int i = 0; i < n; ++i) control(0x09); break;
+        case 'I': for (int i = 0; i < std::min(n, cols_); ++i) control(0x09); break;
         case 'J': {
             const int mode = param(0, 0);
             if (mode == 0) {
@@ -755,9 +765,9 @@ void Screen::csiDispatch(uint8_t final) {
             touch();
             break;
         }
-        case 'b':   // REP
+        case 'b':   // REP (a line at most, as it's for: a few bytes that ask for 65535, over and over, stopped the window)
             if (last_printed_)
-                for (int i = 0; i < std::min(n, 65535); ++i) print(last_printed_);
+                for (int i = 0, most = std::min(n, cols_); i < most; ++i) print(last_printed_);
             break;
         case 'c':
             if (gt) replies_ += "\x1b[>1;10;0c";        // DA2: a VT220-ish xterm
@@ -930,7 +940,13 @@ void Screen::oscDispatch() {
         } else if (!links_.empty() && links_.back() == uri) {
             cur_link_ = static_cast<uint16_t>(links_.size());
         } else {
-            if (links_.size() >= 65535) links_.clear();   // (old cells then point nowhere)
+            if (links_.size() >= 65535) {                 // begun again: the old ones point nowhere, not at the new addresses
+                links_.clear();
+                const auto none = [](Line& line) { for (Cell& c : line) c.link = 0; };
+                std::for_each(scrollback_.begin(), scrollback_.end(), none);
+                std::for_each(main_.begin(), main_.end(), none);
+                std::for_each(alt_.begin(), alt_.end(), none);
+            }
             links_.push_back(uri);
             cur_link_ = static_cast<uint16_t>(links_.size());
         }

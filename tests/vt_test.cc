@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <string>
+
 using fbx::term::Color;
 using fbx::term::Screen;
 
@@ -337,6 +340,56 @@ TEST(Vt, WhatIsNoUtf8IsNoText) {
     Screen s(20, 1);
     s.feed("\xf7\xbf\xbf\xbf|\xed\xa0\x80|\xe0\x81\x81|\xc1\x81|한😀");
     EXPECT_EQ(s.text(), "\uFFFD|\uFFFD|\uFFFD|\uFFFD|한😀\n");
+}
+
+// A program's full screen made narrower: a wide character at the new edge isn't left half.
+TEST(Vt, NoHalfOfAWideCharacterAtANewEdge) {
+    Screen s(6, 2);
+    s.feed("\x1b[?1049ha\uc548b");
+    s.resize(2, 2);
+    EXPECT_EQ(s.text(), "a\n");
+    EXPECT_EQ(s.line(0)[1].width, 1);
+}
+
+// Erasing the end of a line where the next wide character didn't fit leaves the one there whole.
+TEST(Vt, ErasingAWrapsSpaceLeavesTheCharacterBeforeIt) {
+    Screen s(3, 3);
+    s.feed("\uc548\uc548\x1b[1;3H\x1b[K");
+    EXPECT_EQ(s.lineText(0), "\uc548");
+    EXPECT_EQ(s.line(0)[0].width, 2);
+    EXPECT_EQ(s.line(0)[1].width, 0);
+}
+
+// A few bytes that ask for very much, over and over, don't stop the window.
+TEST(Vt, AskingForVeryMuchTakesNoTime) {
+    Screen s(80, 24);
+    std::string many = "a";
+    for (int i = 0; i < 100000; ++i) many += "\x1b[65535b\x1b[65535I";
+    const auto from = std::chrono::steady_clock::now();
+    s.feed(many);
+    EXPECT_LT(std::chrono::steady_clock::now() - from, std::chrono::seconds(8));
+    s.feed("\x1b[2J\x1b[H-\x1b[9b");                    // (what it's for)
+    EXPECT_EQ(s.lineText(0), "----------");
+}
+
+// Links are numbered again after very many: an old one doesn't become a new address.
+TEST(Vt, AnOldLinkIsNeverAnotherAddress) {
+    Screen s(80, 3);
+    s.feed("\x1b]8;;http://first/\x07x\x1b[2;1H");
+    ASSERT_EQ(s.link(s.line(0)[0].link), "http://first/");
+    for (int i = 0; i < 65535; ++i) s.feed("\x1b]8;;http://n/" + std::to_string(i) + "\x07y\r");
+    EXPECT_EQ(s.link(s.line(0)[0].link), "");
+    EXPECT_EQ(s.link(s.line(1)[0].link), "http://n/65534");
+}
+
+// After a full reset the lines have new numbers: what was selected is gone, not other text.
+TEST(Vt, AFullResetUsesNoLineNumberAgain) {
+    Screen s(5, 2);
+    s.feed("one\r\ntwo\r\nsix");
+    ASSERT_EQ(s.textBetween(0, 0, 0, 4), "one");
+    s.feed("\x1b" "cnew");
+    EXPECT_EQ(s.absoluteLine(0), nullptr);
+    EXPECT_EQ(s.textBetween(s.dropped(), 0, s.dropped(), 4), "new");
 }
 
 TEST(Vt, SurvivesGarbage) {
