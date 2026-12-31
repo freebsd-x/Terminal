@@ -1,8 +1,8 @@
 // vt.cc — see vt.h.
 
 #include "vt.h"
-#include "marks.h"
 #include "shared/letter_case.h"
+#include "shared/marked_letters.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -435,7 +435,7 @@ void Screen::print(char32_t c) {
         if (cell->width == 0 && at > 0) --cell;
         if (cell->width == 0) return;
         char32_t whole = syllable(cell->ch, c);
-        if (!whole) whole = marked(cell->ch, c);
+        if (!whole) whole = fbx::shared::marked(cell->ch, c);
         if (whole) {
             cell->ch = last_printed_ = whole;
             touch();
