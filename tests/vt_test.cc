@@ -261,9 +261,32 @@ TEST(Vt, KoreanWrittenInItsPartsIsWholeLetters) {
     EXPECT_EQ(s.lineText(0), "한글");
     EXPECT_EQ(s.cursorRow(), 0);
     s.feed("\r\ne\u0301\u1161x\u11ab");                 // (what has nothing to join: as before)
-    EXPECT_EQ(s.lineText(1), "ex");
+    EXPECT_EQ(s.lineText(1), "éx");
     s.feed("\x1b[2;1H\u1161한\u11ab");
     EXPECT_EQ(s.lineText(1), "한");
+}
+
+TEST(Vt, ALetterAndItsMarksAreOne) {
+    Screen s(12, 3);
+    s.feed("cafe\u0301 Vie\u0323\u0302t");             // as a Mac names a file
+    EXPECT_EQ(s.lineText(0), "café Việt");
+    EXPECT_EQ(s.cursorCol(), 9);
+    s.feed("\r\n\u304b\u3099\u30cf\u309a\u3099x");        // (a second one that goes with nothing isn't shown)
+    EXPECT_EQ(s.lineText(1), "がパx");
+    EXPECT_EQ(s.cursorCol(), 5);
+    s.feed("\x1b[3;12He\u0301");                       // the last cell, with the wrap still to come
+    EXPECT_EQ(s.line(2).back().ch, U'é');
+    EXPECT_EQ(s.cursorRow(), 2);
+    s.feed("\x1b[3;1H\u0301");
+    EXPECT_EQ(s.cursorCol(), 0);
+}
+
+// As the system's own table has it, or a program's cursor is somewhere else than the text.
+TEST(Vt, CharactersAreAsWideAsProgramsThink) {
+    using fbx::term::charWidth;
+    for (const char32_t c : {U'가', U'が', U'漢', U'😀', U'🏽', U'🛜', U'☰', U'㉐'}) EXPECT_EQ(charWidth(c), 2) << static_cast<uint32_t>(c);
+    for (const char32_t c : {U'\u3099', U'\u309a', U'\u302a', U'\u0670', U'\u200d', U'\ufe0f'}) EXPECT_EQ(charWidth(c), 0) << static_cast<uint32_t>(c);
+    for (const char32_t c : {U'é', U'│', U'①', U'㉈', U'♥'}) EXPECT_EQ(charWidth(c), 1) << static_cast<uint32_t>(c);
 }
 
 TEST(Vt, PartsAfterAColonBelongToTheOneBefore) {
