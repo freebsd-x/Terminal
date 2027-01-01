@@ -108,6 +108,9 @@ static void moveDivider(float r) {
                  cb ? [cb](const XBusMessage& r){ cb(r); } : XBusClient::ResponseCallback{});
 }
 
+// No shell was given: this account doesn't administer the computer.
+static bool g_for_administrators = false;
+
 // Create a new session via TerminalService, then call done_cb(id, name).
 static void createSession(const std::string& name, uint16_t cols, uint16_t rows,
                            std::function<void(uint32_t, std::string)> done_cb) {
@@ -123,6 +126,8 @@ static void createSession(const std::string& name, uint16_t cols, uint16_t rows,
                      TerminalSessionReady ready{};
                      std::memcpy(&ready, resp.payload_, sizeof(ready));
                      ready.name_[sizeof(ready.name_) - 1] = '\0';
+                     if (!ready.id_ && ready.why_ == kTerminalForAdministrators && !std::exchange(g_for_administrators, true) && g_rebuild_panes)
+                         g_rebuild_panes();
                      done_cb(ready.id_, ready.name_);
                  });
 }
@@ -647,7 +652,8 @@ int main(int argc, char** argv) {
             } else {
                 // No session yet — placeholder
                 auto lbl = std::make_shared<TextWidget>(
-                    fbx::xkit::tr("No sessions.  Press Ctrl+Shift+N or click \"+ New\"."), 13.0f);
+                    g_for_administrators ? fbx::xkit::tr("Terminal is for administrators of this computer. This account isn't one.")
+                                         : fbx::xkit::tr("No sessions.  Press Ctrl+Shift+N or click \"+ New\"."), 13.0f);
                 lbl->setColor(Color{0.35f, 0.35f, 0.35f, 1.0f});
                 lbl->setPadding(30.0f);
                 pane_container->addChild(lbl);
